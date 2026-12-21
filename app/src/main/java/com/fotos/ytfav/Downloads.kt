@@ -13,6 +13,7 @@ import androidx.work.*
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -84,6 +85,11 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
         val tmp = File(applicationContext.cacheDir, "dl-$dlId").apply { deleteRecursively(); mkdirs() }
         val cr = applicationContext.contentResolver
         var pending: Uri? = null
+        // O Android parou este trabalho: encerra o yt-dlp na hora, para ele não rodar junto com a próxima tentativa.
+        val guard = launch {
+            try { awaitCancellation() }
+            finally { if (isStopped) runCatching { YoutubeDL.getInstance().destroyProcessById("dl-$dlId") } }
+        }
         suspend fun canceled() = isStopped || app.db.downloads().status(dlId) == DStatus.CANCELED
         try {
             // Cancelado enquanto esperava na fila: não começa.
@@ -146,21 +152,31 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
             pending = uri
             cr.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
             if (canceled()) throw YoutubeDL.CanceledException()
-            cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-            pending = null
-            app.db.downloads().update(d.copy(status = DStatus.DONE, progress = 1f, uri = uri.toString(), sizeBytes = file.length()))
+            // Publicar o arquivo e anotar "concluído" andam juntos, mesmo se o Android parar o trabalho bem aqui.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                pending = null
+                app.db.downloads().update(d.copy(status = DStatus.DONE, progress = 1f, uri = uri.toString(), sizeBytes = file.length()))
+            }
             Result.success()
         } catch (e: Throwable) {
             // Arquivo pela metade em Downloads: apaga, para não sobrar cópia escondida.
             pending?.let { u -> runCatching { cr.delete(u, null, null) } }
-            val wasCanceled = e is YoutubeDL.CanceledException || e is kotlinx.coroutines.CancellationException ||
-                runCatching { canceled() }.getOrDefault(false)
-            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                if (wasCanceled) app.db.downloads().markCanceled(dlId)
-                else app.db.downloads().update(d.copy(status = DStatus.FAILED, error = (e.message ?: e.toString()).lines().lastOrNull { it.isNotBlank() }?.take(300)))
+            var again = false
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val dao = app.db.downloads()
+                if (dao.status(dlId) == DStatus.CANCELED) Unit // você cancelou
+                // O Android parou o trabalho: volta para a fila, e o WorkManager começa de novo quando puder.
+                else if (isStopped) dao.requeue(dlId)
+                else if (e is YoutubeDL.CanceledException || e is kotlinx.coroutines.CancellationException) dao.markCanceled(dlId)
+                // O yt-dlp desistiu antes de o Android avisar que a rede caiu: também volta para a fila.
+                else if (noNetwork()) { again = true; dao.requeue(dlId) }
+                else dao.update(d.copy(status = DStatus.FAILED, error = (e.message ?: e.toString()).lines().lastOrNull { it.isNotBlank() }?.take(300)))
             }
             if (e is kotlinx.coroutines.CancellationException) throw e
-            Result.failure()
-        } finally { tmp.deleteRecursively() }
+            if (again) Result.retry() else Result.failure()
+        } finally { guard.cancel(); tmp.deleteRecursively() }
     }
+
+    private fun noNetwork() = applicationContext.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork == null
 }

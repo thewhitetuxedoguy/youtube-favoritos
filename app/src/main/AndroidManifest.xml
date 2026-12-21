@@ -13,6 +13,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Para instalar e atualizar o NewPipe. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android 12+: sem esta permissão o Android ignora o pedido de atualizar sem perguntar. -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- Android 11+: para ver se o NewPipe está instalado e abrir vídeos nele. -->
     <queries>
         <package android:name="org.schabi.newpipe" />

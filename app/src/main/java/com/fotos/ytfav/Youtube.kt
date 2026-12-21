@@ -69,15 +69,18 @@ object Youtube {
     fun fetchChannel(channelId: String): List<Pair<FeedEntry, Int>> {
         val rest = channelId.removePrefix("UC")
         val out = LinkedHashMap<String, Pair<FeedEntry, Int>>()
-        var any = false
+        var videosOk = false
         for ((prefix, type) in listOf("UULF" to VType.VIDEO, "UUSH" to VType.SHORT, "UULV" to VType.LIVE)) {
             val f = runCatching { playlistFeed(prefix + rest) }.getOrNull() ?: continue
-            any = true
+            if (type == VType.VIDEO) videosOk = true
             f.entries.forEach { if (!out.containsKey(it.id)) out[it.id] = it to type }
         }
-        if (!any) {
-            val f = channelFeed(channelId) ?: throw Exception("feed do canal indisponível")
-            f.entries.forEach { out[it.id] = it to (if (it.isShortLink) VType.SHORT else VType.VIDEO) }
+        // A lista de vídeos não respondeu (falha do YouTube, ou canal só de Shorts ou lives): lê o RSS geral do canal e,
+        // se ele também falhar, a página do canal pelo extrator do NewPipe. Falhando tudo, o canal conta como erro.
+        if (!videosOk) {
+            val f = runCatching { channelFeed(channelId) }.getOrNull()
+            if (f != null) f.entries.forEach { if (!out.containsKey(it.id)) out[it.id] = it to (if (it.isShortLink) VType.SHORT else VType.VIDEO) }
+            else NpExtract.recentVideos(channelId).forEach { if (!out.containsKey(it.id)) out[it.id] = it to VType.VIDEO }
         }
         return out.values.toList()
     }

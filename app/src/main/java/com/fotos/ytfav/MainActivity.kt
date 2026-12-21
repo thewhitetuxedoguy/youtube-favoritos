@@ -44,6 +44,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -199,7 +200,8 @@ object PlayerHolder {
                 if (fresh) Streams.invalidate(v.id)
                 linkMs = null; linkAt = 0L
                 val s = Streams.cached(app, v.id, Streams.HEIGHT) ?: run {
-                    if (!app.ytReady) { stage = "Preparando o yt-dlp..."; app.ensureYtDlp() }
+                    // O NewPipe não usa o Python: só espera ele abrir quando a busca é direto pelo yt-dlp.
+                    if (!app.ytReady && Streams.needsYtDlp(v.id)) { stage = "Preparando o yt-dlp..."; app.ensureYtDlp() }
                     stage = "Buscando o vídeo no YouTube..."
                     val t0 = System.currentTimeMillis()
                     // Vigia: avisa se demorar e, depois de 60 s, para a busca e mostra o erro com Tentar de novo.
@@ -522,8 +524,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Deixa o yt-dlp e o cache de links prontos assim que a tela abre, sem buscar nada:
-        // o primeiro vídeo não espera o Python iniciar. As checagens de canais continuam sem ele.
+        // Deixa os arquivos do yt-dlp (a reserva) e o cache de links prontos, sem abrir o Python nem buscar nada.
         App.app.scope.launch { runCatching { App.app.ensureYtDlp() } }
         App.app.scope.launch { runCatching { Streams.dropOldFlags(); Streams.warm(App.app) } }
         // Aparência guardada numa cópia rápida, lida sem travar a abertura (antes esperava o banco de preferências).
@@ -535,7 +536,7 @@ class MainActivity : ComponentActivity() {
         readIntent(intent)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         setContent {
-            val pref by App.app.prefs.flow.map { it.theme }.collectAsState(initial = savedTheme)
+            val pref by App.app.prefs.flow.map { it.theme }.collectAsStateWithLifecycle(initialValue = savedTheme)
             LaunchedEffect(pref) { if (ui.getString("theme", null) != pref) ui.edit().putString("theme", pref).apply() }
             val dark = isDark(pref)
             LaunchedEffect(dark) { applyBars(dark) }
@@ -555,8 +556,8 @@ class MainActivity : ComponentActivity() {
     @OptIn(UnstableApi::class)
     override fun onStart() {
         super.onStart()
-        // Abre (ou mantém) o Python com o yt-dlp carregado: o vídeo que você tocar não espera ele iniciar.
-        App.app.scope.launch { runCatching { YtServer.warm() } }
+        // Só quando os vídeos vão direto pelo yt-dlp: deixa o Python carregado, para o toque não esperar ele iniciar.
+        App.app.scope.launch { runCatching { if (Streams.ytDlpFirst()) YtServer.warm() } }
         BgVideo.onUiVisible(true)
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         val f = MediaController.Builder(this, token).buildAsync()
@@ -687,7 +688,7 @@ fun PlayerScreen(nav: NavHostController) {
     val land = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     DisposableEffect(Unit) { onDispose { act.setFullscreen(false); resetBrightness(act) } }
     val c = PlayerHolder.controller
-    val settings by App.app.prefs.flow.collectAsState(initial = null)
+    val settings by App.app.prefs.flow.collectAsStateWithLifecycle(initialValue = null)
     val gestOn = rememberUpdatedState(settings?.gestures ?: true)
     var hint by remember { mutableStateOf<String?>(null) }
     var panel by remember { mutableStateOf(false) }
@@ -711,7 +712,11 @@ fun PlayerScreen(nav: NavHostController) {
                         attachGestures(this, act, { gestOn.value }) { hint = it }
                     }
                 },
-                update = { it.player = c },
+                update = {
+                    it.player = c
+                    // Tela acesa enquanto a imagem toca; pausado ou só com som, ela apaga normalmente.
+                    it.keepScreenOn = PlayerHolder.isPlaying && !PlayerHolder.audioOnly
+                },
                 modifier = Modifier.fillMaxSize(),
             ) else CircularProgressIndicator(color = Hud.accent)
             // Deitado ou em tela cheia: fila, qualidade e modo sono num painel por cima do vídeo.
@@ -774,7 +779,7 @@ fun PlayerScreen(nav: NavHostController) {
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Volume estável", color = Color.White, style = MaterialTheme.typography.titleMedium)
-                    val fxNow by AudioFx.status.collectAsState()
+                    val fxNow by AudioFx.status.collectAsStateWithLifecycle()
                     Text(fxNow.line()?.takeIf { steady || settings?.voiceBoost == true }
                         ?: if (steady) "Ligado: segura os estouros de som alto"
                         else if (settings?.voiceBoost == true) "Desligado. O realce de voz continua ligado"

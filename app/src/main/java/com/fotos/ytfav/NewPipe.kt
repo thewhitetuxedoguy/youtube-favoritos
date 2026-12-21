@@ -34,6 +34,8 @@ object NewPipe {
     const val PKG = "org.schabi.newpipe"
     private const val API = "https://api.github.com/repos/TeamNewPipe/NewPipe/releases/latest"
     private const val NOTIF_ID = 77001
+    /** SHA-256 do certificado oficial do NewPipe, publicado em newpipe.net. */
+    private const val CERT = "cb84069bd68116bafae5ee4ee5b08a567aa6d898404e7cb12f9e756df5cf5cab"
 
     /** O que está acontecendo com a instalação, para a tela de Configurações. */
     val status = MutableStateFlow<String?>(null)
@@ -138,6 +140,8 @@ object NewPipe {
         if (!newer(rel.version, have)) return@withLock done("O NewPipe já está na última versão (${rel.version}).")
         if (!canInstall(app)) return@withLock done("Falta permitir que o YouTube Favoritos instale apps. Toque em \"Permitir instalar apps\".")
         val file = try { download(app, rel) } catch (e: Throwable) { return@withLock done("O download do NewPipe falhou: ${e.message ?: "sem internet"}") }
+        val bad = withContext(Dispatchers.IO) { verify(app, file) }
+        if (bad != null) { file.delete(); return@withLock done("Não instalei o NewPipe ${rel.version}: $bad") }
         try { install(app, file, rel.version) } catch (e: Throwable) { return@withLock done("Não consegui instalar: ${e.message}") }
         val msg = if (have == null) "Instalando o NewPipe ${rel.version}..." else "Atualizando o NewPipe de $have para ${rel.version}..."
         status.value = msg; msg
@@ -168,6 +172,14 @@ object NewPipe {
             if (total > 0 && got != total) error("arquivo incompleto")
             out
         } catch (e: Throwable) { out.delete(); throw e } finally { c.disconnect() }
+    }
+
+    /** Confere o APK baixado: é o NewPipe e foi assinado com a chave oficial. Devolve o problema, ou null. */
+    private fun verify(ctx: Context, apk: File): String? {
+        val got = ctx.packageManager.getPackageArchiveInfo(apk.path, PackageManager.GET_SIGNING_CERTIFICATES) ?: return "o arquivo baixado não é um APK válido."
+        if (got.packageName != PKG) return "o arquivo é de outro app."
+        if (SelfUpdate.certs(got)?.contains(CERT) != true) return "a assinatura não é a oficial do NewPipe. Pode ser um arquivo falso."
+        return null
     }
 
     /** Entrega o APK ao instalador do Android. A resposta chega no [NewPipeInstallReceiver]. */

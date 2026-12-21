@@ -12,7 +12,6 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -95,7 +94,7 @@ object Streams {
     const val HEIGHT = 1080
 
     private val cache = ConcurrentHashMap<String, Stream>()
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Stream>>()
+    private val searches = SharedSearch<Stream>()
     private var loaded = false
     private fun file(ctx: Context) = File(ctx.filesDir, "streams2.json").also { File(ctx.filesDir, "streams.json").delete() }
 
@@ -226,58 +225,60 @@ object Streams {
     /** Devolve do cache ou chama o yt-dlp; se já estiver buscando esse vídeo, espera a mesma busca. */
     suspend fun get(ctx: Context, id: String, height: Int, fresh: Boolean = false, pid: String? = null): Stream {
         if (!fresh) cached(ctx, id, height)?.let { return it }
-        inFlight[id]?.let { return it.await() }
-        val d = CompletableDeferred<Stream>()
-        inFlight.putIfAbsent(id, d)?.let { return it.await() }
-        try {
-            val t0 = System.currentTimeMillis()
-            // 1) Extrator do NewPipe (sem Python, bem mais rápido). Se o link dele foi recusado pelo YouTube,
-            //    este vídeo vai direto para o yt-dlp.
-            val npDead = fresh && deadLink(lastHttpCode) && id in npIds
-            if (npDead) npFailed(id)
-            if (useNp(id)) {
-                val st = try { NpExtract.fetch(id, height) } catch (e: Throwable) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    android.util.Log.w("Streams", "extrator do NewPipe falhou em $id, indo para o yt-dlp", e); null
-                }
-                if (st != null) {
-                    npIds += id; lastSource = "NewPipe"
-                    if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
-                    cache[id] = st; trimMemory(id); saveLater(ctx)
-                    if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
-                    d.complete(st); return st
-                }
+        return searches.run(id) {
+            try { search(ctx, id, height, fresh, pid) } catch (e: Throwable) {
+                if (isMembersOnly(e)) runCatching { App.app.db.videos().setMembersOnly(id, true) }
+                throw e
             }
-            npIds -= id
-            // 2) yt-dlp. O player levou 403 com o link: a atualização do yt-dlp vai para segundo plano, sem você esperar.
-            if (fresh && lastHttpCode == 403 && !npDead) updateInBackground()
-            val p = pid ?: "pl-$id"
-            // O pedido do jeito que o próprio yt-dlp faz; se falhar, uma vez com outros clientes do YouTube.
-            // Depois de um aviso de robô, os outros clientes vão primeiro por 30 min.
-            // Primeiro o cliente que não precisa resolver o desafio em JavaScript do YouTube (bem mais rápido no
-            // celular e com menos pedidos); se ele não trouxer o vídeo, o jeito padrão do yt-dlp.
-            val levels = if (altFirst()) listOf(Level.ALT, Level.MAIN) else listOf(Level.FAST, Level.MAIN)
-            var s: Stream? = null
-            for ((i, lv) in levels.withIndex()) {
-                try { s = fetch(id, height, p, lv); break } catch (e: Exception) {
-                    if (e is YoutubeDL.CanceledException || isMembersOnly(e)) throw e
-                    // Aviso de robô: para aqui, sem a segunda tentativa, porque cada pedido a mais prolonga o bloqueio.
-                    if (isBotCheck(e)) { botCheckSeen(lv); updateInBackground(); throw e }
-                    if ((e.message ?: "").contains("403")) updateInBackground()
-                    if (i == levels.lastIndex) throw e
-                }
+        }
+    }
+
+    /** A busca de verdade: extrator do NewPipe primeiro, yt-dlp de reserva. */
+    private suspend fun search(ctx: Context, id: String, height: Int, fresh: Boolean, pid: String?): Stream {
+        val t0 = System.currentTimeMillis()
+        // 1) Extrator do NewPipe (sem Python, bem mais rápido). Se o link dele foi recusado pelo YouTube,
+        //    este vídeo vai direto para o yt-dlp.
+        val npDead = fresh && deadLink(lastHttpCode) && id in npIds
+        if (npDead) npFailed(id)
+        if (useNp(id)) {
+            val st = try { NpExtract.fetch(id, height) } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                android.util.Log.w("Streams", "extrator do NewPipe falhou em $id, indo para o yt-dlp", e); null
             }
-            val st = s!!
-            lastSource = "yt-dlp"
-            if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
-            cache[id] = st; trimMemory(id); saveLater(ctx)
-            // Guarda o título na língua original (a lista do YouTube pode vir traduzida).
-            if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
-            d.complete(st); return st
-        } catch (e: Throwable) {
-            if (isMembersOnly(e)) runCatching { App.app.db.videos().setMembersOnly(id, true) }
-            d.completeExceptionally(e); throw e
-        } finally { inFlight.remove(id) }
+            if (st != null) {
+                npIds += id; lastSource = "NewPipe"
+                if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
+                cache[id] = st; trimMemory(id); saveLater(ctx)
+                if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
+                return st
+            }
+        }
+        npIds -= id
+        // 2) yt-dlp. O player levou 403 com o link: a atualização do yt-dlp vai para segundo plano, sem você esperar.
+        if (fresh && lastHttpCode == 403 && !npDead) updateInBackground()
+        val p = pid ?: "pl-$id"
+        // O pedido do jeito que o próprio yt-dlp faz; se falhar, uma vez com outros clientes do YouTube.
+        // Depois de um aviso de robô, os outros clientes vão primeiro por 30 min.
+        // Primeiro o cliente que não precisa resolver o desafio em JavaScript do YouTube (bem mais rápido no
+        // celular e com menos pedidos); se ele não trouxer o vídeo, o jeito padrão do yt-dlp.
+        val levels = if (altFirst()) listOf(Level.ALT, Level.MAIN) else listOf(Level.FAST, Level.MAIN)
+        var s: Stream? = null
+        for ((i, lv) in levels.withIndex()) {
+            try { s = fetch(id, height, p, lv); break } catch (e: Exception) {
+                if (e is YoutubeDL.CanceledException || isMembersOnly(e)) throw e
+                // Aviso de robô: para aqui, sem a segunda tentativa, porque cada pedido a mais prolonga o bloqueio.
+                if (isBotCheck(e)) { botCheckSeen(lv); updateInBackground(); throw e }
+                if ((e.message ?: "").contains("403")) updateInBackground()
+                if (i == levels.lastIndex) throw e
+            }
+        }
+        val st = s!!
+        lastSource = "yt-dlp"
+        if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
+        cache[id] = st; trimMemory(id); saveLater(ctx)
+        // Guarda o título na língua original (a lista do YouTube pode vir traduzida).
+        if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
+        return st
     }
 
     private enum class Level { FAST, MAIN, ALT }
@@ -291,6 +292,10 @@ object Streams {
     /** O link do NewPipe foi recusado neste vídeo; se acontecer em 3 vídeos em 24 h, o yt-dlp vira o padrão por 3 dias. */
     private fun npFailed(id: String) { noNp += id; strike("np", id) }
     private suspend fun useNp(id: String) = App.app.prefs.get().source == "newpipe" && !ruleOn("np") && id !in noNp
+    /** Este vídeo vai direto para o yt-dlp, sem passar pelo extrator do NewPipe? */
+    suspend fun needsYtDlp(id: String) = !useNp(id)
+    /** Os vídeos estão indo direto para o yt-dlp? Só aí vale deixar o Python aberto à espera. */
+    suspend fun ytDlpFirst() = App.app.prefs.get().source != "newpipe" || ruleOn("np")
     /** O extrator do NewPipe está fora por ter falhado seguido? */
     fun npPaused() = ruleOn("np")
 

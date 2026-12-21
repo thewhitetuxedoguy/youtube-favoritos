@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
@@ -13,6 +14,7 @@ import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -27,7 +29,7 @@ object NpExtract {
     @Volatile private var ready = false
     private val LOC = Localization("pt", "BR")
 
-    @Synchronized private fun init() {
+    @Synchronized internal fun init() {
         if (ready) return
         org.schabi.newpipe.extractor.NewPipe.init(Http, LOC, ContentCountry("BR"))
         ready = true
@@ -88,6 +90,23 @@ object NpExtract {
         Streams.Stream(id, info.name ?: "", dur, thumb, emptyMap(),
             bestV?.url, bestA?.url, pUrl, progressive?.height ?: 0, height, exp,
             bestV?.headers ?: emptyMap(), bestA?.headers ?: emptyMap(), pUrl?.let { headersFor(it) } ?: emptyMap(), all)
+    }
+
+    /**
+     * Vídeos dos últimos 2 dias pela página do canal, para quando o RSS do YouTube não responde. Os mais antigos ficam
+     * de fora: a data aqui é aproximada ("há 3 dias") e eles entrariam nas Novidades como se fossem novos.
+     */
+    fun recentVideos(channelId: String): List<FeedEntry> {
+        init()
+        val ex = ServiceList.YouTube.getChannelTabExtractorFromId("channel/$channelId", ChannelTabs.VIDEOS)
+        ex.fetchPage()
+        val now = System.currentTimeMillis()
+        return ex.initialPage.items.filterIsInstance<StreamInfoItem>().mapNotNull { v ->
+            val id = Regex("[?&]v=([\\w-]{11})").find(v.url)?.groupValues?.get(1) ?: return@mapNotNull null
+            val at = v.uploadDate?.instant?.toEpochMilli() ?: return@mapNotNull null
+            if (at > now || now - at > 2 * 86_400_000L) return@mapNotNull null
+            FeedEntry(id, v.name, at, "https://i.ytimg.com/vi/$id/mqdefault.jpg", false)
+        }
     }
 
     private const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"

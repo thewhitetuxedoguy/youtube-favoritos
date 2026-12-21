@@ -104,6 +104,28 @@ object Scheduler {
             .build()
         WorkManager.getInstance(ctx).enqueueUniqueWork("check", ExistingWorkPolicy.KEEP, req)
     }
+
+    /** Alguns canais não responderam: tenta só eles daqui a 15 min (e mais duas vezes, com espera maior). */
+    suspend fun enqueueRetry(ctx: Context) {
+        val s = (ctx.applicationContext as App).prefs.get()
+        val c = Constraints.Builder()
+            .setRequiredNetworkType(if (s.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(s.skipLowBattery).build()
+        val req = OneTimeWorkRequestBuilder<RetryWorker>().setConstraints(c)
+            .setInitialDelay(java.time.Duration.ofMinutes(15))
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, java.time.Duration.ofMinutes(15)).build()
+        WorkManager.getInstance(ctx).enqueueUniqueWork("check-retry", ExistingWorkPolicy.REPLACE, req)
+    }
+}
+
+/** Lê de novo só os canais que falharam na última checagem. */
+class RetryWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p) {
+    override suspend fun doWork(): Result {
+        val ids = Checker.failed.value
+        if (ids.isEmpty()) return Result.success()
+        val r = Checker.run(applicationContext, only = ids)
+        return if (r.errors > 0 && runAttemptCount < 2) Result.retry() else Result.success()
+    }
 }
 
 class AlarmReceiver : BroadcastReceiver() {
@@ -158,27 +180,38 @@ class CheckWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p) {
 
     override suspend fun doWork(): Result {
         val r = Checker.run(applicationContext)
-        return if (r.failedAll && runAttemptCount < 3) Result.retry() else Result.success()
+        if (r.failedAll && runAttemptCount < 3) return Result.retry()
+        if (r.errors > 0 && !r.failedAll) Scheduler.enqueueRetry(applicationContext)
+        return Result.success()
     }
 }
 
 object Checker {
     data class Outcome(val newVideos: List<Pair<Video, String>>, val errors: Int, val failedAll: Boolean)
 
-    suspend fun run(ctx: Context): Outcome = withContext(Dispatchers.IO) {
+    private fun store() = App.app.getSharedPreferences("checagem", Context.MODE_PRIVATE)
+    /** Canais que não responderam na última checagem, para o aviso em Novidades e a nova tentativa. */
+    val failed = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(store().getStringSet("falhas", null)?.toSet() ?: emptySet())
+
+    /** [only]: lê só estes canais (nova tentativa dos que falharam). */
+    suspend fun run(ctx: Context, only: Set<String>? = null): Outcome = withContext(Dispatchers.IO) {
         val app = ctx.applicationContext as App
-        val channels = app.db.channels().list()
+        val channels = app.db.channels().list().filter { only == null || it.id in only }
         val sem = Semaphore(4)
         val errors = AtomicInteger(0)
+        val bad = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val found = coroutineScope {
             channels.map { ch ->
                 async {
                     sem.withPermit {
-                        try { syncChannel(app, ch) } catch (e: Exception) { errors.incrementAndGet(); emptyList() }
+                        try { syncChannel(app, ch) } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Throwable) { android.util.Log.w("Checker", "canal ${ch.id} não respondeu", e); errors.incrementAndGet(); bad += ch.id; emptyList() }
                     }
                 }
             }.awaitAll().flatten()
         }
+        failed.value = bad.toSet()
+        store().edit().putStringSet("falhas", bad.toSet()).apply()
         val vipIds = channels.filter { it.vip }.map { it.id }.toSet()
         // Canais silenciados: o vídeo entra nas Novidades, mas sem aviso.
         val muted = channels.filter { it.mutedUntil > System.currentTimeMillis() }.map { it.id }.toSet()

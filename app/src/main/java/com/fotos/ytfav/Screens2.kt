@@ -37,9 +37,11 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import coil3.compose.AsyncImage
 import com.fotos.ytfav.ui.*
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /* ---------------- Lista que carrega mais ao rolar ---------------- */
@@ -68,6 +70,9 @@ class Pager(
      * no meio da procura não cancela a leitura (antes isso virava o erro "scope left the composition").
      */
     private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+
+    /** A tela saiu: para a leitura em andamento. */
+    fun close() { scope.cancel() }
 
     /** Pede mais itens; se já estiver lendo, não faz nada. */
     fun load() { if (!loading && hasMore) scope.launch { more() } }
@@ -176,7 +181,7 @@ private fun NavHostController.openItem(scope: kotlinx.coroutines.CoroutineScope,
 
 @Composable
 fun FollowButton(channelId: String) {
-    val followed by remember(channelId) { app.db.channels().watch(channelId) }.collectAsState(initial = null)
+    val followed by remember(channelId) { app.db.channels().watch(channelId) }.collectAsStateWithLifecycle(initialValue = null)
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
@@ -194,7 +199,7 @@ fun FollowButton(channelId: String) {
 
 @Composable
 fun ChannelScreen(nav: NavHostController, channelId: String) {
-    val ch by remember(channelId) { app.db.channels().watch(channelId) }.collectAsState(initial = null)
+    val ch by remember(channelId) { app.db.channels().watch(channelId) }.collectAsStateWithLifecycle(initialValue = null)
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -211,6 +216,9 @@ fun ChannelScreen(nav: NavHostController, channelId: String) {
     }
     val shorts = remember(channelId) { Pager { Browse.list(Browse.channelShortsUrl(channelId), it) } }
     val lists = remember(channelId) { Pager { Browse.list(Browse.channelPlaylistsUrl(channelId), it) } }
+    // Trocou o filtro ou saiu da tela: a leitura para, em vez de seguir em segundo plano.
+    DisposableEffect(videos) { onDispose { videos.close() } }
+    DisposableEffect(shorts, lists) { onDispose { shorts.close(); lists.close() } }
     val name = ch?.name ?: videos.page?.channelName ?: videos.items.firstOrNull()?.channelName ?: "Canal"
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -240,6 +248,7 @@ fun ChannelScreen(nav: NavHostController, channelId: String) {
 fun RemotePlaylistScreen(nav: NavHostController, listId: String, title: String) {
     val scope = rememberCoroutineScope()
     val pager = remember(listId) { Pager { Browse.list(Browse.playlistUrl(listId), it, 50) } }
+    DisposableEffect(pager) { onDispose { pager.close() } }
     var saving by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -300,6 +309,7 @@ fun SearchScreen(nav: NavHostController) {
         SearchState.remember(t)
         val f = SearchState.filters
         val sp = f.sp()
+        SearchState.pager?.close()
         SearchState.pager = Pager(keep = f.keep) { start -> Browse.search(t, start, sp = sp) }
     }
     var showFilters by remember { mutableStateOf(false) }
@@ -314,7 +324,7 @@ fun SearchScreen(nav: NavHostController) {
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { go() }),
                 // Limpar volta para as pesquisas recentes.
                 trailingIcon = if (text.isNotEmpty() || SearchState.pager != null) { {
-                    IconButton({ text = ""; SearchState.query = ""; SearchState.pager = null }) {
+                    IconButton({ text = ""; SearchState.query = ""; SearchState.pager?.close(); SearchState.pager = null }) {
                         Icon(Icons.Default.Close, "Limpar a busca", tint = Hud.link)
                     }
                 } } else null)
@@ -333,7 +343,7 @@ fun SearchScreen(nav: NavHostController) {
                 SearchState.history.forEach { h ->
                     Text(h, style = MaterialTheme.typography.bodyLarge, color = Hud.link, modifier = Modifier.fillMaxWidth().clickable { go(h) }.padding(horizontal = 20.dp, vertical = 12.dp))
                 }
-            } else EmptyState(R.drawable.ic_news, "Pesquise qualquer vídeo", "Os resultados ficam só aqui e não entram nas Novidades. Cada busca leva alguns segundos.")
+            } else EmptyState(R.drawable.ic_news, "Pesquise qualquer vídeo", "Os resultados ficam só aqui e não entram nas Novidades.")
             return@Column
         }
         key(p) { SearchResults(nav, p) }
@@ -395,8 +405,8 @@ fun BibliotecaScreen(nav: NavHostController) {
 /** Em cima o que ficou pela metade, embaixo o que você já assistiu, do mais recente para o mais antigo. */
 @Composable
 private fun HistoryPane(nav: NavHostController) {
-    val going by remember { app.db.videos().inProgress() }.collectAsState(initial = null)
-    val done by remember { app.db.videos().history() }.collectAsState(initial = null)
+    val going by remember { app.db.videos().inProgress() }.collectAsStateWithLifecycle(initialValue = null)
+    val done by remember { app.db.videos().history() }.collectAsStateWithLifecycle(initialValue = null)
     val g = going ?: return; val d = done ?: return
     if (g.isEmpty() && d.isEmpty()) {
         EmptyState(R.drawable.ic_notebook, "Nada assistido ainda", "Os vídeos que você começar aparecem aqui, para continuar de onde parou.")
@@ -470,7 +480,7 @@ private fun HistoryRow(r: VideoRow, going: Boolean, open: () -> Unit, complete: 
 
 @Composable
 private fun PlaylistsPane(nav: NavHostController) {
-    val lists by remember { app.db.playlists().all() }.collectAsState(initial = null)
+    val lists by remember { app.db.playlists().all() }.collectAsStateWithLifecycle(initialValue = null)
     var creating by remember { mutableStateOf(false) }
     var pasting by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
@@ -550,8 +560,8 @@ fun NameDialog(title: String, initial: String, close: () -> Unit, save: (String)
 
 @Composable
 fun MyPlaylistScreen(nav: NavHostController, id: Long) {
-    val pl by remember(id) { app.db.playlists().watch(id) }.collectAsState(initial = null)
-    val items by remember(id) { app.db.playlists().items(id) }.collectAsState(initial = emptyList())
+    val pl by remember(id) { app.db.playlists().watch(id) }.collectAsStateWithLifecycle(initialValue = null)
+    val items by remember(id) { app.db.playlists().items(id) }.collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
     var renaming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
@@ -678,8 +688,8 @@ private fun SmallIconText(t: String, label: String, enabled: Boolean, onClick: (
 /** Escolher em quais playlists o vídeo fica. */
 @Composable
 fun AddToPlaylistDialog(videoId: String, close: () -> Unit) {
-    val lists by remember { app.db.playlists().all() }.collectAsState(initial = emptyList())
-    val inLists by remember(videoId) { app.db.playlists().listsOf(videoId) }.collectAsState(initial = emptyList())
+    val lists by remember { app.db.playlists().all() }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val inLists by remember(videoId) { app.db.playlists().listsOf(videoId) }.collectAsStateWithLifecycle(initialValue = emptyList())
     var creating by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = close, containerColor = Hud.surface,
         title = { Text("Salvar em playlist") },

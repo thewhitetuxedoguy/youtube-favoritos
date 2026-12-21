@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import coil3.compose.AsyncImage
 import com.fotos.ytfav.ui.*
@@ -90,11 +91,11 @@ fun NovidadesScreen(nav: NavHostController) {
     var mode by rememberSaveable { mutableIntStateOf(0) }
     var grp by rememberSaveable { mutableStateOf<String?>(null) }
     val all = mode == 1
-    val groups by remember { app.db.channels().groups() }.collectAsState(initial = emptyList())
-    val list by remember(mode, grp) { if (mode == 2) app.db.videos().later() else app.db.videos().feed(all, grp) }.collectAsState(initial = null)
-    val unseen by remember { app.db.videos().unseenCount() }.collectAsState(initial = 0)
-    val unseenGrp by remember(grp) { grp?.let { app.db.videos().unseenCountIn(it) } ?: kotlinx.coroutines.flow.flowOf(0) }.collectAsState(initial = 0)
-    val channels by remember { app.db.channels().all() }.collectAsState(initial = null)
+    val groups by remember { app.db.channels().groups() }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val list by remember(mode, grp) { if (mode == 2) app.db.videos().later() else app.db.videos().feed(all, grp) }.collectAsStateWithLifecycle(initialValue = null)
+    val unseen by remember { app.db.videos().unseenCount() }.collectAsStateWithLifecycle(initialValue = 0)
+    val unseenGrp by remember(grp) { grp?.let { app.db.videos().unseenCountIn(it) } ?: kotlinx.coroutines.flow.flowOf(0) }.collectAsStateWithLifecycle(initialValue = 0)
+    val channels by remember { app.db.channels().all() }.collectAsStateWithLifecycle(initialValue = null)
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
@@ -131,6 +132,11 @@ fun NovidadesScreen(nav: NavHostController) {
                     items(groups) { g -> BlockButton(g, { grp = if (grp == g) null else g }, variant = if (grp == g) Btn.Gold else Btn.Ghost, small = true) }
                 }
             }
+            // Um canal que você deixou de seguir não conta.
+            val badChannels by Checker.failed.collectAsStateWithLifecycle()
+            val bad = channels?.count { it.id in badChannels } ?: 0
+            if (bad > 0 && mode != 2) Text(if (bad == 1) "1 canal não respondeu na última checagem. Pode faltar vídeo dele." else "$bad canais não responderam na última checagem. Pode faltar vídeo deles.",
+                style = MaterialTheme.typography.bodySmall, color = Hud.textMuted, modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp))
             Spacer(Modifier.height(10.dp))
             PullToRefreshBox(refreshing, ::check, Modifier.fillMaxSize()) {
                 val items = list
@@ -271,7 +277,7 @@ private fun CardIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, labe
 
 @Composable
 fun CanaisScreen(nav: NavHostController) {
-    val list by remember { app.db.channels().all() }.collectAsState(initial = emptyList())
+    val list by remember { app.db.channels().all() }.collectAsStateWithLifecycle(initialValue = emptyList())
     // Canais que ficaram sem foto: busca a foto uma vez por abertura do app.
     LaunchedEffect(list.count { it.avatarUrl.isNullOrBlank() }) {
         if (list.any { it.avatarUrl.isNullOrBlank() } && !avatarsTried) { avatarsTried = true; runCatching { Youtube.fillMissingAvatars() } }
@@ -346,7 +352,7 @@ fun ChannelDialog(ch: Channel, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     var c by remember { mutableStateOf(ch) }
     var confirm by remember { mutableStateOf(false) }
-    val groups by remember { app.db.channels().groups() }.collectAsState(initial = emptyList())
+    val groups by remember { app.db.channels().groups() }.collectAsStateWithLifecycle(initialValue = emptyList())
     AlertDialog(onDismissRequest = close, containerColor = Hud.surface,
         title = { Text(c.name, style = MaterialTheme.typography.titleLarge) },
         text = {
@@ -383,7 +389,7 @@ fun ChannelDialog(ch: Channel, close: () -> Unit) {
 
 @Composable
 fun VideoScreen(nav: NavHostController, id: String, fromPlaylist: Boolean = false) {
-    val row by remember(id) { app.db.videos().watch(id) }.collectAsState(initial = null)
+    val row by remember(id) { app.db.videos().watch(id) }.collectAsStateWithLifecycle(initialValue = null)
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf<String?>(null) }
@@ -391,7 +397,7 @@ fun VideoScreen(nav: NavHostController, id: String, fromPlaylist: Boolean = fals
     var picker by remember { mutableStateOf<List<Youtube.Choice>?>(null) }
     var pickerTitle by remember { mutableStateOf("") }
     var info by remember { mutableStateOf<String?>(null) }
-    val prefsNow by remember { app.prefs.flow }.collectAsState(initial = null)
+    val prefsNow by remember { app.prefs.flow }.collectAsStateWithLifecycle(initialValue = null)
     var npMissing by remember { mutableStateOf(false) }
     val r = row ?: return
     val v = r.v
@@ -616,7 +622,7 @@ private fun ActionTile(title: String, sub: String, on: Boolean, modifier: Modifi
 
 @Composable
 fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
-    val list by remember { app.db.downloads().all() }.collectAsState(initial = emptyList())
+    val list by remember { app.db.downloads().all() }.collectAsStateWithLifecycle(initialValue = emptyList())
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var selected by remember { mutableStateOf(setOf<Long>()) }
@@ -707,7 +713,7 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
 
 @Composable
 fun ConfigScreen(nav: NavHostController) {
-    val s by remember { app.prefs.flow }.collectAsState(initial = Settings())
+    val s by remember { app.prefs.flow }.collectAsStateWithLifecycle(initialValue = Settings())
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var ytVersion by remember { mutableStateOf<String?>(null) }
@@ -800,7 +806,7 @@ fun ConfigScreen(nav: NavHostController) {
         }
         GameBox(Modifier.fillMaxWidth()) {
             Text("Som e gestos", style = MaterialTheme.typography.titleMedium)
-            val fxNow by AudioFx.status.collectAsState()
+            val fxNow by AudioFx.status.collectAsStateWithLifecycle()
             SwitchRow("Volume estável", "Segura os estouros: vídeo com áudio alto do nada ou mais alto que os outros fica no mesmo nível. Desligado, nada dele age, nem o modo noite; suas escolhas ficam guardadas. Também dá para mudar no player.", s.steadyVolume) { v -> scope.launch { app.prefs.setSteady(v) } }
             SwitchRow("Modo noite", if (s.nightMode && !s.steadyVolume) "Pausado enquanto o Volume estável está desligado." else "Um toque só: compressão forte, graves cortados e picos mais segurados. Liga o volume estável junto.",
                 s.nightMode && s.steadyVolume) { v -> scope.launch { if (v) { app.prefs.setNight(true); app.prefs.setSteady(true) } else app.prefs.setNight(false) } }
@@ -824,6 +830,7 @@ fun ConfigScreen(nav: NavHostController) {
 
         ConfigSection("Sistema")
         key(tick) { PermissionsBox(ctx) }
+        BackupBox()
         AppUpdateBox(s)
 
         GameBox(Modifier.fillMaxWidth()) {
@@ -900,10 +907,10 @@ fun ResumoScreen() {
     val days = listOf(7, 30, 3650)[range]
     val from = java.time.LocalDate.now(ZONE).minusDays(days - 1L)
     val fromDay = from.toEpochDay()
-    val total by remember(range) { app.db.stats().total(fromDay) }.collectAsState(initial = 0L)
-    val vids by remember(range) { app.db.stats().videos(fromDay) }.collectAsState(initial = 0)
-    val chans by remember(range) { app.db.stats().byChannel(fromDay) }.collectAsState(initial = emptyList())
-    val perDay by remember(range) { app.db.stats().byDay(fromDay) }.collectAsState(initial = emptyList())
+    val total by remember(range) { app.db.stats().total(fromDay) }.collectAsStateWithLifecycle(initialValue = 0L)
+    val vids by remember(range) { app.db.stats().videos(fromDay) }.collectAsStateWithLifecycle(initialValue = 0)
+    val chans by remember(range) { app.db.stats().byChannel(fromDay) }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val perDay by remember(range) { app.db.stats().byDay(fromDay) }.collectAsStateWithLifecycle(initialValue = emptyList())
     val released by produceState(0, range) { value = app.db.videos().publishedSince(from.atStartOfDay(ZONE).toInstant().toEpochMilli()) }
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState())) {
         ScreenHeader("Resumo", "O que saiu e o que você assistiu") { SettingsButton() }
@@ -1097,13 +1104,36 @@ private fun ChannelTile(ch: Channel, open: () -> Unit, edit: () -> Unit) {
     }
 }
 
+/* ---------------- Backup ---------------- */
+
+@Composable
+private fun BackupBox() {
+    val msg by Backup.status.collectAsStateWithLifecycle()
+    val busy by Backup.busy.collectAsStateWithLifecycle()
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri -> if (uri != null) Backup.export(app, uri) }
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) Backup.import(app, uri) }
+    GameBox(Modifier.fillMaxWidth()) {
+        Text("Backup", style = MaterialTheme.typography.titleMedium)
+        Text("Salva num arquivo seus canais, playlists, histórico, Assistir depois e Configurações. Os vídeos baixados não entram. " +
+            "Importar junta com o que já está no app, sem apagar nada; canais repetidos e as Configurações ficam como no arquivo.",
+            style = MaterialTheme.typography.bodySmall, color = Hud.textMuted)
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BlockButton("Exportar", { save.launch(Backup.fileName()) }, Modifier.weight(1f), enabled = !busy, small = true)
+            // Alguns gerenciadores de arquivos não reconhecem .json: mostra todos.
+            BlockButton("Importar", { open.launch(arrayOf("*/*")) }, Modifier.weight(1f), Btn.Ghost, enabled = !busy, small = true)
+        }
+        msg?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp)) }
+    }
+}
+
 /* ---------------- Atualização do próprio app ---------------- */
 
 @Composable
 private fun AppUpdateBox(s: Settings) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val msg by SelfUpdate.status.collectAsState()
+    val msg by SelfUpdate.status.collectAsStateWithLifecycle()
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) { tick++; onPauseOrDispose { } }
     val canInstall = remember(tick) { NewPipe.canInstall(ctx) }
@@ -1136,8 +1166,8 @@ private fun AppUpdateBox(s: Settings) {
 private fun NewPipeBox(s: Settings) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val changed by NewPipe.changed.collectAsState()
-    val msg by NewPipe.status.collectAsState()
+    val changed by NewPipe.changed.collectAsStateWithLifecycle()
+    val msg by NewPipe.status.collectAsStateWithLifecycle()
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) { tick++; onPauseOrDispose { } }
     val have = remember(changed, tick) { NewPipe.installedVersion(ctx) }
@@ -1187,7 +1217,7 @@ private fun NewPipeBox(s: Settings) {
 fun NewPipeMissingDialog(onClose: () -> Unit, onAppPlayer: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val msg by NewPipe.status.collectAsState()
+    val msg by NewPipe.status.collectAsStateWithLifecycle()
     var started by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = onClose,
         title = { Text("NewPipe não encontrado") },

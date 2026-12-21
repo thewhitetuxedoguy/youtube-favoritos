@@ -132,7 +132,7 @@ object SelfUpdate {
         } catch (e: Throwable) { out.delete(); throw e } finally { c.disconnect() }
     }
 
-    private fun certs(info: PackageInfo?): Set<String>? {
+    internal fun certs(info: PackageInfo?): Set<String>? {
         val si = info?.signingInfo ?: return null
         val sigs = if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
         if (sigs.isNullOrEmpty()) return null

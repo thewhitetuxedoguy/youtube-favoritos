@@ -86,6 +86,8 @@ interface PlaylistDao {
     @Query("SELECT COALESCE(MAX(pos), 0) + 1 FROM playlist_items WHERE playlistId = :id") suspend fun nextPos(id: Long): Long
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun add(i: PlaylistItem): Long
     @Query("DELETE FROM playlist_items WHERE playlistId = :id AND videoId = :videoId") suspend fun remove(id: Long, videoId: String)
+    @Query("SELECT * FROM playlists ORDER BY createdAt") suspend fun listAll(): List<Playlist>
+    @Query("SELECT * FROM playlist_items ORDER BY playlistId, pos") suspend fun allItems(): List<PlaylistItem>
     @Query("SELECT playlistId FROM playlist_items WHERE videoId = :videoId") fun listsOf(videoId: String): Flow<List<Long>>
     @Query("SELECT pos FROM playlist_items WHERE playlistId = :id AND videoId = :videoId") suspend fun posOf(id: Long, videoId: String): Long?
     @Query("UPDATE playlist_items SET pos = :pos WHERE playlistId = :id AND videoId = :videoId") suspend fun setPos(id: Long, videoId: String, pos: Long)
@@ -143,6 +145,9 @@ interface ChannelDao {
 interface StatsDao {
     @Query("INSERT OR IGNORE INTO watch_log(videoId, day, channelId, ms) VALUES(:v, :day, :ch, 0)") suspend fun ensure(v: String, day: Long, ch: String)
     @Query("UPDATE watch_log SET ms = ms + :ms WHERE videoId = :v AND day = :day") suspend fun add(v: String, day: Long, ms: Long)
+    @Query("SELECT * FROM watch_log") suspend fun listAll(): List<WatchLog>
+    /** Fica o maior dos dois tempos: importar o mesmo backup duas vezes não soma em dobro. */
+    @Query("UPDATE watch_log SET ms = MAX(ms, :ms) WHERE videoId = :v AND day = :day") suspend fun atLeast(v: String, day: Long, ms: Long)
     @Query("SELECT COALESCE(SUM(ms), 0) FROM watch_log WHERE day >= :from") fun total(from: Long): Flow<Long>
     @Query("SELECT COUNT(*) FROM (SELECT videoId FROM watch_log WHERE day >= :from GROUP BY videoId HAVING SUM(ms) >= 30000)") fun videos(from: Long): Flow<Int>
     @Query("""SELECT w.channelId AS channelId, c.name AS name, SUM(w.ms) AS ms, SUM(w.ms >= 30000) AS videos
@@ -232,6 +237,15 @@ interface VideoDao {
     @Query("UPDATE videos SET durationSec = :d WHERE id = :id") suspend fun setDuration(id: String, d: Int)
     @Query("""DELETE FROM videos WHERE channelId = :ch AND laterAt = 0 AND watchedAt = 0 AND positionMs = 0 AND id NOT IN (SELECT videoId FROM playlist_items) AND id NOT IN (SELECT videoId FROM downloads)""")
     suspend fun deleteChannel(ch: String)
+    /** O que vale guardar num backup: vistos, em andamento, histórico, Depois e o que está em playlists. */
+    @Query("SELECT * FROM videos WHERE seen = 1 OR laterAt > 0 OR watchedAt > 0 OR positionMs > 0 OR id IN (SELECT videoId FROM playlist_items)")
+    suspend fun forBackup(): List<Video>
+    /** Junta um vídeo do backup com o que já está aqui: vale o que foi assistido por último, e nada se perde. */
+    @Query("""UPDATE videos SET seen = MAX(seen, :seen), external = MIN(external, :external),
+        positionMs = CASE WHEN :watchedAt > watchedAt THEN :pos ELSE positionMs END,
+        laterAt = CASE WHEN laterAt = 0 THEN :later ELSE laterAt END,
+        watchedAt = MAX(watchedAt, :watchedAt) WHERE id = :id""")
+    suspend fun mergeBackup(id: String, seen: Boolean, external: Boolean, pos: Long, later: Long, watchedAt: Long)
     @Query("UPDATE videos SET external = 1 WHERE channelId = :ch") suspend fun detachChannel(ch: String)
 }
 
@@ -246,6 +260,8 @@ interface DownloadDao {
     /** Começa só se ainda estiver na fila. Devolve 0 se já foi cancelado. */
     @Query("UPDATE downloads SET status = 1, error = NULL WHERE id = :id AND status = 0") suspend fun markRunning(id: Long): Int
     @Query("UPDATE downloads SET status = 4, error = NULL WHERE id = :id AND status IN (0, 1)") suspend fun markCanceled(id: Long): Int
+    /** O Android parou o trabalho (rede caiu, por exemplo): volta para a fila. Não mexe em cancelado ou concluído. */
+    @Query("UPDATE downloads SET status = 0, error = NULL WHERE id = :id AND status = 1") suspend fun requeue(id: Long): Int
     @Query("SELECT status FROM downloads WHERE id = :id") suspend fun status(id: Long): Int?
     @Query("SELECT DISTINCT videoId FROM downloads") suspend fun videoIds(): List<String>
     @Query("DELETE FROM downloads WHERE id = :id") suspend fun delete(id: Long)
@@ -346,7 +362,7 @@ class Prefs(private val ctx: Context) {
             streamHeight = p[kHeight]?.toIntOrNull() ?: 720,
             vipMinutes = p[kVip]?.toIntOrNull() ?: 30,
             weekly = p[kWeekly] ?: true,
-            weeklyHour = p[kWeeklyHour]?.toIntOrNull() ?: 18,
+            weeklyHour = p[kWeeklyHour]?.toIntOrNull()?.coerceIn(0, 23) ?: 18,
             sbOn = p[kSbOn] ?: true,
             fastStart = p[kFast] ?: true,
             steadyVolume = p[kSteady] ?: true,
@@ -371,6 +387,16 @@ class Prefs(private val ctx: Context) {
         )
     }
     suspend fun get() = flow.first()
+
+    private val textKeys = listOf(kTimes, kHeight, kVip, kWeeklyHour, kSbCats, kSteadyLevel, kSteadyBoost, kSteadySpeed, kCeil, kTheme, kPlayer, kSource)
+    private val switchKeys = listOf(kWifi, kLow, kExact, kWeekly, kSbOn, kFast, kSteady, kVoice, kTarget, kMulti, kNight, kFocus, kCeilOn, kFxDl, kGest, kNpAuto, kAppAuto)
+    /** As Configurações que você mudou, para o backup. */
+    suspend fun export(): Map<String, Any> = ctx.store.data.first().asMap().entries.associate { it.key.name to it.value }
+    /** Só entram opções conhecidas e com o tipo certo. */
+    suspend fun import(m: Map<String, Any>) = ctx.store.edit { p ->
+        textKeys.forEach { k -> (m[k.name] as? String)?.let { p[k] = it } }
+        switchKeys.forEach { k -> (m[k.name] as? Boolean)?.let { p[k] = it } }
+    }
     suspend fun setTimes(t: List<String>) = ctx.store.edit { it[kTimes] = t.distinct().sorted().joinToString(",") }
     suspend fun setWifi(v: Boolean) = ctx.store.edit { it[kWifi] = v }
     suspend fun setLow(v: Boolean) = ctx.store.edit { it[kLow] = v }

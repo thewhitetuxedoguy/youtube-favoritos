@@ -11,9 +11,9 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Navegar pelo YouTube (grade de um canal, playlists dos canais e pesquisa) usando o yt-dlp
- * em modo "lista rápida" (--flat-playlist), que só lê as listas, sem abrir cada vídeo.
- * Cada página leva alguns segundos; por isso tudo fica guardado em memória por 30 minutos.
+ * Navegar pelo YouTube (grade de um canal, playlists dos canais e pesquisa). Primeiro o extrator do NewPipe
+ * ([NpLists]), sem Python; se ele falhar, o yt-dlp em modo "lista rápida" (--flat-playlist), que só lê as listas,
+ * sem abrir cada vídeo. Tudo fica guardado em memória por 30 minutos.
  */
 object Browse {
     data class Item(
@@ -33,12 +33,54 @@ object Browse {
     fun channelPlaylistsUrl(id: String) = "https://www.youtube.com/channel/$id/playlists"
     fun playlistUrl(id: String) = "https://www.youtube.com/playlist?list=$id"
 
+    /* ---- Extrator do NewPipe ---- */
+    private class Cursor(val at: Long, val list: Continued<Item>)
+    private val cursors = ConcurrentHashMap<String, Cursor>()
+    /** Listas que o NewPipe não conseguiu ler há pouco: vão direto para o yt-dlp. */
+    private val npBad = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Página pelo extrator do NewPipe, ou null para usar o yt-dlp.
+     * [canBeEmpty]: canal sem Shorts ou sem playlists é normal; nas outras listas, vir vazia é sinal de falha.
+     */
+    private suspend fun np(key: String, start: Int, count: Int, canBeEmpty: Boolean = false, open: () -> Chunk<Item>): Page? {
+        if (App.app.prefs.get().source != "newpipe" || npBad[key]?.let(::fresh) == true) return null
+        val c = cursors[key]?.takeIf { fresh(it.at) } ?: Cursor(System.currentTimeMillis(), Continued { open() }).also {
+            cursors[key] = it
+            cursors.trim(20, { x -> x.at }, { x -> !fresh(x.at) })
+        }
+        return try {
+            val (l, more) = withContext(Dispatchers.IO) { c.list.slice(start, count) }
+            if (start == 0 && l.isEmpty() && !canBeEmpty) error("a lista veio vazia")
+            val items = withOriginal(l)
+            Page(items, more, c.list.title, items.firstOrNull()?.channelId, items.firstOrNull()?.channelName)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Throwable) {
+            android.util.Log.w("Browse", "o NewPipe não leu $key, indo para o yt-dlp", e)
+            cursors.remove(key, c); npBad[key] = System.currentTimeMillis()
+            npBad.trim(40, { it }, { !fresh(it) })
+            null
+        }
+    }
+
+    private val CHANNEL_TAB = Regex("/channel/(UC[\\w-]{22})/(videos|shorts|playlists)$")
+    private suspend fun npList(url: String, start: Int, count: Int): Page? {
+        CHANNEL_TAB.find(url)?.let { m ->
+            val (id, tab) = m.destructured
+            return np(url, start, count, canBeEmpty = tab != "videos") { NpLists.channel(id, tab) }
+        }
+        // Mix (RD...) não tem fim e o endereço é outro: fica com o yt-dlp.
+        val id = playlistIdFrom(url)?.takeIf { !it.startsWith("RD") } ?: return null
+        return np(url, start, count) { NpLists.playlist(id) }
+    }
+
     /**
      * Lê os itens [start, start+count) de uma lista do YouTube.
-     * A primeira página vem sozinha (rápida). Daí em diante o yt-dlp busca 3 páginas de uma vez,
+     * No yt-dlp, a primeira página vem sozinha (rápida). Daí em diante ele busca 3 páginas de uma vez,
      * que ficam guardadas, e as rolagens seguintes saem da memória.
      */
     suspend fun list(url: String, start: Int, count: Int = PAGE): Page {
+        npList(url, start, count)?.let { return it }
         if (start == 0) return cached("$url|0|$count") { fetchList(url, 0, count) }
         val block = count * 3
         val blockStart = blocks.keys.filter { it.first == url }.map { it.second }
@@ -63,6 +105,8 @@ object Browse {
      * depois da primeira página, ele busca 60 a mais de uma vez e as próximas rolagens saem da memória.
      */
     suspend fun search(query: String, start: Int, count: Int = 20, sp: String = ""): Page {
+        // Sem filtro, ou só com o de tipo: extrator do NewPipe. Data, duração e ordem só o endereço do YouTube aceita.
+        SEARCH_TYPES[sp]?.let { type -> np("search|$type|$query", start, count, canBeEmpty = type != "all") { NpLists.search(query, type) }?.let { return it } }
         // Com filtros, usa a página de resultados do YouTube com o código de filtro (sp).
         val key = if (sp.isEmpty()) query else "$query|$sp"
         suspend fun fetch(n: Int): Page {
@@ -79,6 +123,9 @@ object Browse {
         val slice = all.items.drop(start).take(count)
         return Page(slice, slice.isNotEmpty() && (all.items.size > start + count || all.hasMore))
     }
+
+    /** Código de filtro do YouTube que só escolhe o tipo → nome do tipo no extrator. */
+    private val SEARCH_TYPES = mapOf("" to "all", "EgIQAQ%3D%3D" to "videos", "EgIQAg%3D%3D" to "channels", "EgIQAw%3D%3D" to "playlists")
 
     private val blocks = ConcurrentHashMap<Pair<String, Int>, Cached>()
     private val searches = ConcurrentHashMap<String, Cached>()
@@ -106,9 +153,11 @@ object Browse {
 
     private suspend fun flat(target: String, extra: YoutubeDLRequest.() -> Unit): JSONObject = withContext(Dispatchers.IO) {
         App.app.ensureYtDlp()
-        fun run(): String {
+        suspend fun run(): String {
             val r = ytRequest(target).apply { addOption("--flat-playlist"); addOption("-J"); extra() }
-            return ytRun { YoutubeDL.getInstance().execute(r).out }
+            val pid = "ls-${System.nanoTime()}"
+            // O Python que já estiver aberto; senão, um processo só para isto, encerrado se você sair da tela.
+            return YtServer.run(r, user = true, tag = pid) ?: killOnCancel({ Streams.kill(pid) }) { ytRun { YoutubeDL.getInstance().execute(r, pid, null).out } }
         }
         val out = try { run() } catch (e: Exception) {
             if (!(e.message ?: "").contains("403")) throw e
@@ -201,21 +250,39 @@ object Browse {
         runCatching { YoutubeDL.getInstance().destroyProcessById("pl-import-$listId") }
     }
 
+    /** A playlist inteira pelo extrator do NewPipe, ou null para usar o yt-dlp. */
+    private suspend fun npWhole(listId: String, progress: (Int) -> Unit): Pair<String?, List<Item>>? {
+        if (listId.startsWith("RD") || App.app.prefs.get().source != "newpipe") return null
+        val pid = "np-import-$listId-${System.nanoTime()}"
+        importPids[listId] = pid
+        return try {
+            val c = Continued { NpLists.playlist(listId) }
+            val items = c.all { n -> if (importPids[listId] != pid) throw YoutubeDL.CanceledException(); progress(n) }
+                .filter { !it.isPlaylist && it.title != "[Private video]" && it.title != "[Deleted video]" }.distinctBy { it.id }
+            if (items.isEmpty()) error("a playlist veio vazia")
+            c.title to items
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: YoutubeDL.CanceledException) { throw e }
+        catch (e: Throwable) { android.util.Log.w("Browse", "o NewPipe não leu a playlist $listId, indo para o yt-dlp", e); null }
+        finally { importPids.remove(listId, pid) }
+    }
+
     suspend fun fetchWholePlaylist(listId: String, progress: (Int) -> Unit = {}): Pair<String?, List<Item>> = withContext(Dispatchers.IO) {
-        App.app.ensureYtDlp()
         // Uma leitura antiga da mesma playlist que ainda esteja rodando é parada antes de começar outra.
         stopImport(listId)
-        fun run(): String {
+        npWhole(listId, progress)?.let { return@withContext it }
+        App.app.ensureYtDlp()
+        suspend fun run(): String {
             var n = 0
             val r = ytRequest(playlistUrl(listId)).apply { addOption("--flat-playlist"); addOption("-j"); addOption("--ignore-errors") }
             // Id de processo novo a cada leitura: o yt-dlp recusa um id que ainda esteja registrado.
             val pid = "pl-import-$listId-${System.nanoTime()}"
             importPids[listId] = pid
-            return try { ytRun {
+            return try { killOnCancel({ Streams.kill(pid) }) { ytRun {
                 YoutubeDL.getInstance().execute(r, pid) { _, _, line ->
                     if (line.startsWith("{")) { n++; if (n % 25 == 0) progress(n) }
                 }.out
-            } } finally { importPids.remove(listId, pid) }
+            } } } finally { importPids.remove(listId, pid) }
         }
         val out = try { run() } catch (e: Exception) {
             if (!(e.message ?: "").contains("403")) throw e

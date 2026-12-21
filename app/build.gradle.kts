@@ -12,7 +12,7 @@ val ver = Properties().apply { file("versao.properties").inputStream().use { loa
 // Assinatura. No GitHub Actions vem das variáveis YTFAV_* (segredos do repositório).
 // Em casa, vem de assinatura/keystore.properties ao lado da pasta do projeto. A chave nunca vai para o repositório.
 val envKeystore: String? = System.getenv("YTFAV_KEYSTORE")?.takeIf { it.isNotBlank() }
-val ksDir = listOf(rootProject.file("../assinatura"), file("/mnt/project-files/youtube-favoritos/assinatura")).firstOrNull { File(it, "keystore.properties").exists() }
+val ksDir = rootProject.file("../assinatura").takeIf { File(it, "keystore.properties").exists() }
 val ks = Properties().apply { ksDir?.let { d -> File(d, "keystore.properties").inputStream().use { load(it) } } }
 val canSign = envKeystore != null || ksDir != null
 android {
@@ -48,14 +48,22 @@ android {
         release { isMinifyEnabled = false; if (canSign) signingConfig = signingConfigs.getByName("rel") }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
-    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17
+        // O extrator do NewPipe usa funções do Java que só existem no Android 13 ou mais novo.
+        isCoreLibraryDesugaringEnabled = true
+    }
     buildFeatures { compose = true; buildConfig = true }
+    // Nos testes, as funções do Android (Log etc.) não fazem nada em vez de dar erro.
+    testOptions { unitTests.isReturnDefaultValues = true }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 ksp { arg("room.generateKotlin", "true"); arg("room.schemaLocation", "$projectDir/schemas") }
 dependencies {
     val bom = platform("androidx.compose:compose-bom:2025.10.01")
     implementation(bom)
+    // A 2.2.0 pede compileSdk mais novo que o 36.
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui")
@@ -81,4 +89,7 @@ dependencies {
     implementation("com.github.TeamNewPipe:NewPipeExtractor:${ver.getProperty("newpipeExtractor")}")
     implementation("com.google.guava:guava:33.4.8-android")
     implementation("androidx.concurrent:concurrent-futures-ktx:1.3.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("org.xerial:sqlite-jdbc:3.46.1.3")
 }
