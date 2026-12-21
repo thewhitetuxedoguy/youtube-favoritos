@@ -1,0 +1,158 @@
+# Compila o APK assinado e publica uma versão (GitHub Release) quando:
+#  - todo dia, se saiu versão nova do extrator do NewPipe: muda app/versao.properties, compila e publica;
+#    se o extrator novo não compilar, abre uma issue em vez de publicar;
+#  - alguém manda para a main uma versão nova (versionName em app/versao.properties sem release ainda).
+# O app instalado procura a última release uma vez por dia e se atualiza sozinho.
+name: Compilar e publicar
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 9 * * *"   # todo dia, 06:17 em Brasília
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: compilar
+  cancel-in-progress: false
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Manter a checagem diária ligada
+        # O GitHub desliga agendamentos depois de 60 dias sem mudanças no repositório.
+        if: github.event_name == 'schedule'
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/compilar.yml/enable" || true
+
+      - name: Ver se saiu extrator novo do NewPipe
+        id: np
+        if: github.event_name != 'push'
+        run: |
+          set -euo pipefail
+          f=app/versao.properties
+          cur=$(grep '^newpipeExtractor=' $f | cut -d= -f2)
+          latest=$(gh api repos/TeamNewPipe/NewPipeExtractor/releases/latest --jq .tag_name)
+          echo "Extrator atual: $cur, último: $latest"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          top=$(printf '%s\n%s\n' "${cur#v}" "${latest#v}" | sort -V | tail -1)
+          if [ "${latest#v}" != "${cur#v}" ] && [ "$top" = "${latest#v}" ]; then
+            code=$(grep '^versionCode=' $f | cut -d= -f2)
+            name=$(grep '^versionName=' $f | cut -d= -f2)
+            newname="${name%.*}.$(( ${name##*.} + 1 ))"
+            sed -i "s/^newpipeExtractor=.*/newpipeExtractor=$latest/; s/^versionCode=.*/versionCode=$((code + 1))/; s/^versionName=.*/versionName=$newname/" $f
+            echo "Nova versão do app: $newname (extrator $latest)"
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decidir se publica
+        id: rel
+        run: |
+          set -euo pipefail
+          name=$(grep '^versionName=' app/versao.properties | cut -d= -f2)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if gh api "repos/${{ github.repository }}/git/ref/tags/v$name" >/dev/null 2>&1; then
+            echo "A versão $name já foi publicada."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Preparar Java
+        if: github.event_name == 'push' || steps.rel.outputs.publish == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Preparar Gradle
+        if: github.event_name == 'push' || steps.rel.outputs.publish == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Preparar a chave de assinatura
+        id: key
+        if: steps.rel.outputs.publish == 'true'
+        env:
+          KS: ${{ secrets.YTFAV_KEYSTORE_B64 }}
+          SP: ${{ secrets.YTFAV_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KS" ] || [ -z "$SP" ]; then
+            echo "::warning::Faltam os segredos de assinatura (YTFAV_*). Compilo só para testar e não publico nada."
+            echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          printf '%s' "$KS" | base64 -d > "$RUNNER_TEMP/ytfav.jks"
+          echo "YTFAV_KEYSTORE=$RUNNER_TEMP/ytfav.jks" >> "$GITHUB_ENV"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar
+        id: build
+        if: github.event_name == 'push' || steps.rel.outputs.publish == 'true'
+        env:
+          YTFAV_STORE_PASSWORD: ${{ secrets.YTFAV_STORE_PASSWORD }}
+          YTFAV_KEY_ALIAS: ${{ secrets.YTFAV_KEY_ALIAS }}
+          YTFAV_KEY_PASSWORD: ${{ secrets.YTFAV_KEY_PASSWORD }}
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Conferir a assinatura
+        id: apk
+        if: steps.key.outputs.ok == 'true'
+        env:
+          # SHA-256 do certificado da chave do app (é público; serve para não publicar APK com outra chave).
+          CERT: 693b76908b0f6081a6df694cd6e1b5d92c7ed18e7b70742cb0cef29d260e6801
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
+          out=$("$signer" verify --print-certs "$apk")
+          echo "$out"
+          got=$(echo "$out" | grep -m1 'certificate SHA-256 digest' | awk '{print $NF}')
+          if [ "$got" != "$CERT" ]; then echo "::error::Assinado com outra chave"; exit 1; fi
+          cp "$apk" YouTubeFavoritos.apk
+
+      - name: Guardar a versão nova no repositório
+        if: steps.np.outputs.bumped == 'true' && steps.key.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/versao.properties
+          git commit -m "Extrator do NewPipe ${{ steps.np.outputs.latest }}: versão ${{ steps.rel.outputs.name }}"
+          git push origin HEAD:main
+
+      - name: Publicar a versão
+        if: steps.key.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          name=${{ steps.rel.outputs.name }}
+          np=$(grep '^newpipeExtractor=' app/versao.properties | cut -d= -f2)
+          gh release create "v$name" YouTubeFavoritos.apk \
+            --repo "${{ github.repository }}" --target "$(git rev-parse HEAD)" \
+            --title "YouTube Favoritos $name" \
+            --notes "Compilado sozinho pelo GitHub Actions. Extrator do NewPipe $np."
+
+      - name: Avisar que o extrator novo não compilou
+        if: failure() && steps.np.outputs.bumped == 'true' && steps.build.outcome == 'failure'
+        run: |
+          title="O extrator do NewPipe ${{ steps.np.outputs.latest }} não compilou"
+          open=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$title\" in:title" --json number --jq 'length')
+          if [ "$open" = "0" ]; then
+            gh issue create --repo "${{ github.repository }}" --title "$title" \
+              --body "A compilação automática falhou com o extrator novo, então nenhuma versão foi publicada. O app continua na versão anterior, com o yt-dlp de reserva. Detalhes: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi

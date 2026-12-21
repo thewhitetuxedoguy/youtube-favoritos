@@ -1,0 +1,8 @@
+<resources>
+    <color name="frame">#2B3150</color>
+    <color name="bg">#E6ECF5</color>
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>

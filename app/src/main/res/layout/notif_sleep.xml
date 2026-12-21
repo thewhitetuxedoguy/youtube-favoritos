@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingVertical="4dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="bottom">
+        <TextView android:id="@+id/left" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="30 min" android:textSize="30sp" android:textStyle="bold" android:maxLines="1"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+        <TextView android:id="@+id/at" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="10dp" android:layout_marginBottom="5dp" android:text="pausa às 00:00" android:maxLines="1"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification"/>
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="10dp">
+        <TextView android:id="@+id/b_minus" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="−10" android:textStyle="bold" android:textSize="18sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+        <TextView android:id="@+id/b_minus5" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="−5" android:textStyle="bold" android:textSize="18sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+        <TextView android:id="@+id/b_plus5" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="+5" android:textStyle="bold" android:textSize="18sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+        <TextView android:id="@+id/b_plus" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="+10" android:textStyle="bold" android:textSize="18sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+    </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="8dp">
+        <TextView android:id="@+id/b_off" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="✕" android:textStyle="bold" android:textSize="20sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+        <TextView android:id="@+id/b_end" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="Fim do vídeo" android:textStyle="bold" android:textSize="14sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+        <TextView android:id="@+id/b_plus30" android:layout_width="0dp" android:layout_height="52dp" android:layout_weight="1"
+            android:layout_marginHorizontal="3dp" android:background="@drawable/bg_sleep_btn" android:gravity="center" android:maxLines="1"
+            android:text="+30" android:textStyle="bold" android:textSize="18sp"
+            android:textAppearance="@android:style/TextAppearance.Material.Notification.Title"/>
+    </LinearLayout>
+</LinearLayout>
