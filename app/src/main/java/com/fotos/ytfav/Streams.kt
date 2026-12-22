@@ -35,9 +35,15 @@ object Streams {
         val vh: Map<String, String> = emptyMap(), val ah: Map<String, String> = emptyMap(), val fh: Map<String, String> = emptyMap(),
         /** Todos os formatos separados (vídeo sem som e só áudio), para o seletor de qualidade. */
         val fmts: List<Fmt> = emptyList(),
+        /** Live em andamento: endereço da lista HLS. Os outros links ficam vazios. */
+        val hls: String? = null,
     ) {
         fun valid(now: Long = System.currentTimeMillis()) = now < expireAt
     }
+
+    /** Live: vale por pouco tempo, porque quando ela acaba o vídeo passa a ter links normais. */
+    fun liveStream(id: String, title: String, thumb: String?, height: Int, hls: String, headers: Map<String, String>) =
+        Stream(id, title, 0, thumb, headers, null, null, null, 0, height, System.currentTimeMillis() + 25 * 60_000L, hls = hls)
 
     /** Um formato do YouTube: res é o lado menor (1080 num vídeo deitado ou em pé). */
     data class Fmt(
@@ -133,7 +139,7 @@ object Streams {
         runCatching {
             val o = JSONObject()
             // Guarda só os 30 mais recentes que ainda valem: o arquivo não cresce com o uso.
-            cache.values.filter { it.valid() }.sortedByDescending { it.expireAt }.take(30).forEach { s ->
+            cache.values.filter { it.valid() && it.hls == null }.sortedByDescending { it.expireAt }.take(30).forEach { s ->
                 o.put(s.videoId, JSONObject().put("t", s.title).put("d", s.duration).put("th", s.thumb ?: "")
                     .put("h", JSONObject(s.headers)).put("v", s.video ?: "").put("a", s.audio ?: "").put("f", s.fast ?: "")
                     .put("fh", s.fastHeight).put("hh", s.height).put("e", s.expireAt)
@@ -269,7 +275,12 @@ object Streams {
                 // Aviso de robô: para aqui, sem a segunda tentativa, porque cada pedido a mais prolonga o bloqueio.
                 if (isBotCheck(e)) { botCheckSeen(lv); updateInBackground(); throw e }
                 if ((e.message ?: "").contains("403")) updateInBackground()
-                if (i == levels.lastIndex) throw e
+                if (i == levels.lastIndex) {
+                    // Sem nenhum formato comum: pode ser uma live em andamento, que só tem a lista HLS.
+                    val m = e.message ?: ""
+                    if (!m.contains("format is not available") && !m.contains("No video formats")) throw e
+                    s = try { fetch(id, height, p, Level.LIVE) } catch (x: YoutubeDL.CanceledException) { throw x } catch (_: Exception) { throw e }
+                }
             }
         }
         val st = s!!
@@ -281,7 +292,7 @@ object Streams {
         return st
     }
 
-    private enum class Level { FAST, MAIN, ALT }
+    private enum class Level { FAST, MAIN, ALT, LIVE }
 
     /* ---- Extrator do NewPipe ---- */
     /** Vídeos cujo link atual veio do extrator do NewPipe. */
@@ -352,10 +363,10 @@ object Streams {
 
     private suspend fun fetch(id: String, height: Int, pid: String? = null, level: Level = Level.MAIN): Stream = withContext(Dispatchers.IO) {
         App.app.ensureYtDlp()
-        val f = "bv*[height<=$height][ext=mp4]+ba[ext=m4a]/bv*[height<=$height]+ba/b[height<=$height]/b"
+        val f = if (level == Level.LIVE) "b[protocol^=m3u8]" else "bv*[height<=$height][ext=mp4]+ba[ext=m4a]/bv*[height<=$height]+ba/b[height<=$height]/b"
         val ytReq = ytRequest(Youtube.watchUrl(id)).apply {
             addOption("-f", f); addOption("--no-playlist"); addOption("--dump-json")
-            addOption("--extractor-args", when (level) { Level.FAST -> FAST_ARGS; Level.ALT -> ALT_ARGS; Level.MAIN -> MAIN_ARGS })
+            addOption("--extractor-args", when (level) { Level.FAST -> FAST_ARGS; Level.ALT -> ALT_ARGS; Level.MAIN -> MAIN_ARGS; Level.LIVE -> "youtube:skip=translated_subs" })
         }
         // Primeiro o Python que já está aberto; a busca antecipada e a da fila nunca passam na frente do toque.
         val background = pid != null && (pid.startsWith("pf-") || pid.startsWith("nx-"))
@@ -371,6 +382,8 @@ object Streams {
         }
         val info = YoutubeDL.objectMapper.readValue(out, com.yausername.youtubedl_android.mapper.VideoInfo::class.java)
             ?: error("O yt-dlp não devolveu as informações do vídeo")
+        if (level == Level.LIVE) return@withContext liveStream(id, info.title ?: "", info.thumbnail, height,
+            info.url?.takeIf { it.contains("m3u8") } ?: error("não é uma live"), info.httpHeaders ?: emptyMap())
         val req = info.requestedFormats
         var video: String? = null; var audio: String? = null
         val base = info.httpHeaders ?: emptyMap()

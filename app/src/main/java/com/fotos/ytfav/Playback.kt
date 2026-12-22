@@ -78,6 +78,7 @@ class YtSourceFactory(ctx: Context) : MediaSource.Factory {
         val r = Resolved.map[item.mediaId] ?: return def.createMediaSource(item)
         val http = DefaultHttpDataSource.Factory().setDefaultRequestProperties(r.headers).setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000).setReadTimeoutMs(15_000)
+        if (r.live && r.videoUrl != null) return androidx.media3.exoplayer.hls.HlsMediaSource.Factory(http).createMediaSource(item.buildUpon().setUri(r.videoUrl).build())
         // Pedido em partes só enquanto não tiver falhado neste celular; senão, o jeito simples da 1.1.
         Links.register(item.mediaId, r.videoUrl, r.audioUrl, r.bgAudio)
         val pf = (if (Streams.chunkingFor(item.mediaId)) ProgressiveMediaSource.Factory { ChunkedDataSource(http.createDataSource()) }
@@ -144,9 +145,10 @@ class PlaybackService : MediaSessionService() {
         val ms = pendingMs; pendingMs = 0
         val pos = p.currentPosition; val dur = p.duration; val mid = p.currentMediaItem?.mediaId
         val a = application as App
+        val live = p.isCurrentMediaItemLive
         enqueue {
             val vid = videoIdOf(mid) ?: return@enqueue
-            val keep = if (dur > 0 && pos > dur - 30_000) 0L else if (pos < 10_000) 0L else pos
+            val keep = if (live) 0L else if (dur > 0 && pos > dur - 30_000) 0L else if (pos < 10_000) 0L else pos
             val now = System.currentTimeMillis()
             if (ms <= 0) { a.db.videos().savePlay(vid, keep, false, now); return@enqueue }
             if (chFor != vid) { chOf = a.db.videos().channelOf(vid) ?: ""; chFor = vid }
@@ -198,7 +200,7 @@ class PlaybackService : MediaSessionService() {
                     // Modo sono "fim do vídeo": para aqui, sem abrir o próximo da fila.
                     if (SleepTimer.atEnd) { SleepTimer.cancel(); player.volume = 1f }
                     // Fila ou playlist: terminou um vídeo, abre o próximo (funciona com a tela apagada).
-                    else main.launch { PlayerHolder.next() }
+                    else main.launch { if (!PlayerHolder.next()) PlayerHolder.finishedAll() }
                     val mid = player.currentMediaItem?.mediaId
                     (application as App).let { a -> enqueue { videoIdOf(mid)?.let { a.db.videos().finished(it) } } }
                 }
@@ -242,7 +244,9 @@ class PlaybackService : MediaSessionService() {
                         }
                     }
                 }
-                if (SleepTimer.atEnd && player.duration > 0) {
+                // Live não tem fim marcado: espera ela acabar.
+                if (SleepTimer.atEnd && player.isCurrentMediaItemLive) SleepTimer.endAt = now + 3600_000L
+                else if (SleepTimer.atEnd && player.duration > 0) {
                     val sp = player.playbackParameters.speed.coerceAtLeast(0.25f)
                     SleepTimer.endAt = now + ((player.duration - player.currentPosition).coerceAtLeast(0) / sp).toLong() + 1500
                 }

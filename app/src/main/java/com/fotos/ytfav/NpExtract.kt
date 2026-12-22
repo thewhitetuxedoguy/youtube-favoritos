@@ -15,6 +15,7 @@ import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -42,6 +43,15 @@ object NpExtract {
         init()
         val t0 = System.currentTimeMillis()
         val info = StreamInfo.getInfo(ServiceList.YouTube, Youtube.watchUrl(id))
+
+        Regex("/channel/(UC[\\w-]{22})").find(info.uploaderUrl ?: "")?.groupValues?.get(1)?.let { ch -> runCatching { App.app.db.videos().fillChannel(id, ch) } }
+
+        // Live em andamento: só a lista HLS serve; os formatos separados não tocam até ela acabar.
+        if (info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM) {
+            val hls = info.hlsUrl?.ifBlank { null } ?: error("O extrator do NewPipe não trouxe a live")
+            return@withContext Streams.liveStream(id, info.name ?: "", info.thumbnails.maxByOrNull { it.width }?.url, height, hls,
+                mapOf("User-Agent" to YoutubeParsingHelper.getVisionOsUserAgent(LOC)))
+        }
 
         fun headersFor(url: String): Map<String, String> = when {
             YoutubeParsingHelper.isVisionOsStreamingUrl(url) -> mapOf("User-Agent" to YoutubeParsingHelper.getVisionOsUserAgent(LOC))

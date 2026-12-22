@@ -234,6 +234,8 @@ interface VideoDao {
     @Query("""SELECT videos.*, channels.name AS channelName FROM videos LEFT JOIN channels ON channels.id = videos.channelId
         WHERE watchedAt > 0 AND positionMs = 0 ORDER BY watchedAt DESC LIMIT 300""")
     fun history(): Flow<List<VideoRow>>
+    /** Vídeo que chegou só pelo link (Compartilhar): completa o canal quando ele é descoberto. */
+    @Query("UPDATE videos SET channelId = :ch WHERE id = :id AND channelId = ''") suspend fun fillChannel(id: String, ch: String)
     @Query("UPDATE videos SET durationSec = :d WHERE id = :id") suspend fun setDuration(id: String, d: Int)
     @Query("""DELETE FROM videos WHERE channelId = :ch AND laterAt = 0 AND watchedAt = 0 AND positionMs = 0 AND id NOT IN (SELECT videoId FROM playlist_items) AND id NOT IN (SELECT videoId FROM downloads)""")
     suspend fun deleteChannel(ch: String)

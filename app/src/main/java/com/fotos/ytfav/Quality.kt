@@ -33,6 +33,13 @@ fun currentQualityLabel(): String {
 @Composable
 fun QualityRow() {
     val s = PlayerHolder.stream ?: return
+    if (s.hls != null) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
+            Text("Ao vivo", color = Color.White, style = MaterialTheme.typography.titleMedium)
+            Text("A qualidade se ajusta sozinha à internet", color = Hud.onFrameMuted, style = MaterialTheme.typography.bodySmall)
+        }
+        return
+    }
     var open by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {

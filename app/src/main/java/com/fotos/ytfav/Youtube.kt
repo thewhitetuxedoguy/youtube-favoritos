@@ -159,7 +159,9 @@ object Youtube {
 
     data class Resolved(val title: String, val videoUrl: String?, val audioUrl: String?, val headers: Map<String, String>, val duration: Int, val thumb: String?,
                         /** Só o som, para trocar pelo arquivo único quando a tela apaga (null se não houver). */
-                        val bgAudio: String? = null, val bgHeaders: Map<String, String> = emptyMap())
+                        val bgAudio: String? = null, val bgHeaders: Map<String, String> = emptyMap(),
+                        /** Live em andamento: [videoUrl] é a lista HLS. */
+                        val live: Boolean = false)
 
     /** Pede ao yt-dlp os endereços para tocar agora (eles expiram em algumas horas). */
     suspend fun resolve(videoId: String, audioOnly: Boolean, maxHeight: Int): Resolved = withContext(Dispatchers.IO) {

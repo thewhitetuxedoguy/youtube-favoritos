@@ -87,9 +87,60 @@ object PlayerHolder {
     private val scope = kotlinx.coroutines.MainScope()
 
     /** Fila para tocar uma playlist em sequência. */
-    var queue by mutableStateOf<List<Pair<Video, String?>>>(emptyList())
-    var queueIndex by mutableStateOf(-1)
+    private var queueNow by mutableStateOf<List<Pair<Video, String?>>>(emptyList())
+    private var indexNow by mutableStateOf(-1)
+    var queue: List<Pair<Video, String?>>
+        get() = queueNow
+        set(v) { queueNow = v; persist() }
+    var queueIndex: Int
+        get() = indexNow
+        set(v) { indexNow = v; persist() }
     var queueName by mutableStateOf<String?>(null)
+
+    /** Fila de antes de fechar o app, esperando você tocar em continuar. Nada é buscado até lá. */
+    var parked by mutableStateOf(false)
+        private set
+    /** A fila chegou ao fim: não há o que continuar depois. */
+    private var allDone = false
+    private var saveJob: kotlinx.coroutines.Job? = null
+
+    /** Guarda a fila no celular, juntando mudanças seguidas numa gravação só. */
+    private fun persist() {
+        saveJob?.cancel()
+        saveJob = scope.launch {
+            kotlinx.coroutines.delay(500)
+            val cur = last
+            val q = when {
+                cur == null || allDone -> null
+                queue.isEmpty() -> SavedQueue(null, 0, cur.third, listOf(cur.first to cur.second))
+                else -> SavedQueue.of(queueName ?: "Fila", queueIndex.coerceIn(queue.indices), cur.third, queue)
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { QueueFile.save(q) }
+        }
+    }
+    fun finishedAll() { allDone = true; persist() }
+
+    /** O app abriu com o player vazio: deixa a fila guardada pronta no miniplayer. */
+    fun restoreSaved() {
+        fun idle() = job?.isActive != true && stage == null && error == null && (player()?.mediaItemCount ?: 0) == 0
+        if (parked || !idle()) return
+        scope.launch {
+            val q = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { QueueFile.load() } ?: return@launch
+            if (parked || !idle()) return@launch
+            queueToken++
+            val (v, ch) = q.items[q.index]
+            queueNow = if (q.name == null) emptyList() else q.items
+            indexNow = if (q.name == null) -1 else q.index
+            queueName = q.name; last = Triple(v, ch, q.audio); stream = null; pickId = null
+            title = v.title; audioOnly = q.audio; allDone = false; parked = true
+        }
+    }
+
+    /** Continua a fila guardada do ponto onde parou. */
+    fun resumeSaved() {
+        val l = last ?: return
+        if (parked) open(l.first, l.second, l.third, keepQueue = true)
+    }
 
     /** Muda a cada fila nova: o que chegar atrasado para uma fila antiga é ignorado. */
     private var queueToken = 0L
@@ -122,9 +173,9 @@ object PlayerHolder {
         val p = player()
         // O vídeo atual já terminou (ou parou por erro) e nada está abrindo: não há "depois do atual"
         // para esperar, então o novo vídeo toca na hora em vez de ficar parado na fila.
-        val over = job?.isActive != true && (p == null || p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE)
+        val over = !parked && job?.isActive != true && (p == null || p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE)
         if (queue.isEmpty()) {
-            if (cur == null || over || p?.currentMediaItem?.mediaId != cur.first.id) {
+            if (cur == null || !parked && (over || p?.currentMediaItem?.mediaId != cur.first.id)) {
                 playQueue("Fila", listOf(v to channel), 0, false); return "Tocando agora"
             }
             queue = listOf(cur.first to cur.second, v to channel); queueIndex = 0; queueName = "Fila"
@@ -182,6 +233,7 @@ object PlayerHolder {
         // Vídeo avulso: a fila antiga some, e o que ainda chegar dela em segundo plano é ignorado.
         if (!keepQueue && !fresh) { queueToken++; queue = emptyList(); queueIndex = -1; queueName = null }
         last = Triple(v, channel, audio)
+        parked = false; allDone = false; persist()
         file = null; fileGone = null; badPick = null
         if (!fresh) { retried = false; netTries = 0 }
         Streams.stopPrefetch(v.id)
@@ -265,6 +317,8 @@ object PlayerHolder {
 
     private fun start(v: Video, channel: String?, s: Streams.Stream, pos: Long, play: Boolean = true) {
         val c = player() ?: run { stage = null; error = "O player ainda não está pronto. Toque em Tentar de novo."; return }
+        if (s.hls != null) { startLive(c, v, channel, s, play); return }
+        limitVideo(c, null)
         val pv = pickId?.let { id -> s.fmts.firstOrNull { it.id == id } }
         val hdAudio = Streams.bestAudio(s)?.url ?: s.audio
         val hd = if (mode == "hd" && hdAudio != null) Streams.autoVideo(s, except = badPick) else null
@@ -286,13 +340,46 @@ object PlayerHolder {
         }
         Resolved.map[v.id] = r
         Links.reset(v.id)
-        val item = MediaItem.Builder().setMediaId(v.id).setUri("yt://" + v.id)
-            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse("yt://" + v.id)).build())
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(v.title).setArtist(channel).setArtworkUri(v.thumbnail?.let(Uri::parse)).build())
-            .build()
-        c.setMediaItem(item, pos); c.prepare(); c.playWhenReady = play
+        c.setMediaItem(itemFor(v, channel), pos); c.prepare(); c.playWhenReady = play
         title = v.title
         prepareNext()
+    }
+
+    private fun itemFor(v: Video, channel: String?): MediaItem = MediaItem.Builder().setMediaId(v.id).setUri("yt://" + v.id)
+        .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse("yt://" + v.id)).build())
+        .setMediaMetadata(MediaMetadata.Builder().setTitle(v.title).setArtist(channel).setArtworkUri(v.thumbnail?.let(Uri::parse)).build())
+        .build()
+
+    /** Live em andamento: começa no ponto ao vivo e a qualidade se ajusta sozinha. "Ouvir" usa a imagem mais leve. */
+    private fun startLive(c: Player, v: Video, channel: String?, s: Streams.Stream, play: Boolean) {
+        autoFmt = null; pickId = null; mode = if (audioOnly) "audio" else "hd"
+        Resolved.map[v.id] = Youtube.Resolved(s.title, s.hls, null, s.headers, 0, s.thumb, live = true)
+        limitVideo(c, if (audioOnly) 144 else if (Streams.onWifi()) 1080 else Streams.autoMax(false))
+        c.setMediaItem(itemFor(v, channel)); c.prepare(); c.playWhenReady = play
+        title = v.title
+        prepareNext()
+    }
+
+    /** Teto de resolução das lives; null tira o teto (nos outros vídeos quem escolhe é o seletor). */
+    private var limited = false
+    private fun limitVideo(c: Player, max: Int?) {
+        if (max == null && !limited) return
+        limited = max != null
+        c.trackSelectionParameters = c.trackSelectionParameters.buildUpon().setMaxVideoSize(Int.MAX_VALUE, max ?: Int.MAX_VALUE).build()
+    }
+
+    private var liveRetryAt = 0L
+    private fun onLiveError(e: androidx.media3.common.PlaybackException, c: Player, net: Boolean) {
+        val (v, ch, audio) = last ?: return
+        val now = System.currentTimeMillis()
+        when {
+            // Ficou muito para trás do ponto ao vivo (pausa longa): volta para ele.
+            e.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> { stage = "Voltando para o ao vivo..."; c.seekToDefaultPosition(); c.prepare() }
+            net && offline() -> { stage = null; error = "Sem internet. Volto a tocar daqui quando a conexão voltar."; resumeOnNetwork() }
+            // Link vencido ou live que acabou: busca de novo. Se acabou, já vem como vídeo normal.
+            now - liveRetryAt > 60_000 && !Streams.backgroundPaused() -> { liveRetryAt = now; stage = "Buscando a live de novo..."; open(v, ch, audio, fresh = true, startAt = 0, keepQueue = true) }
+            else -> { stage = null; error = "A live não abriu. Ela pode ter terminado; tente de novo daqui a pouco." }
+        }
     }
 
     private var nextJob: kotlinx.coroutines.Job? = null
@@ -303,6 +390,7 @@ object PlayerHolder {
      * Só o próximo, e é cancelado se você abrir outro vídeo.
      */
     private fun prepareNext() {
+        if (parked) return
         val n = queue.getOrNull(queueIndex + 1)?.first
         if (n != null && n.id == nextId) return // já está buscando esse
         cancelNext(n?.id ?: "")
@@ -348,7 +436,7 @@ object PlayerHolder {
             }
             choice.startsWith("a:") -> { pickId = id; mode = "audio"; audioOnly = true }
         }
-        last = Triple(v, ch, audioOnly)
+        last = Triple(v, ch, audioOnly); persist()
         error = null; stage = if (play) "Carregando..." else null
         start(v, ch, s, pos, play)
     }
@@ -401,7 +489,7 @@ object PlayerHolder {
         player()?.let { it.stop(); it.clearMediaItems() }
         queueToken++; queue = emptyList(); queueIndex = -1; queueName = null
         last = null; file = null; fileGone = null; stream = null; pickId = null
-        stage = null; error = null; title = null
+        stage = null; error = null; title = null; parked = false
         SleepTimer.cancel()
     }
 
@@ -422,6 +510,7 @@ object PlayerHolder {
         // Sem internet não adianta mudar o jeito de tocar: só um link novo quando ela voltar.
         val net = e.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             e.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        if (s?.hls != null) { onLiveError(e, c, net); return }
         // O pedido em partes só pode causar erro de rede, do servidor ou de leitura do arquivo, nunca do decodificador ou da saída de som.
         val source = e.errorCode >= androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED &&
             e.errorCode < androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
@@ -490,7 +579,8 @@ object PlayerHolder {
     fun playFile(d: Download, startMs: Long = 0, again: Boolean = false) {
         val c = player() ?: return
         openGen++; watchdog?.cancel(); cancelNext("")
-        file = d; fileStart = startMs; fileGone = null
+        file = d; fileStart = startMs; fileGone = null; parked = false
+        limitVideo(c, null)
         if (!again) fileRetried = false
         audioOnly = d.audioOnly
         val item = MediaItem.Builder().setMediaId("file:${d.id}")
@@ -503,12 +593,18 @@ object PlayerHolder {
 }
 
 /** Pedido de navegação vindo de uma notificação. */
-object NavRequest { var video by mutableStateOf<String?>(null); var tab by mutableStateOf<String?>(null) }
+object NavRequest {
+    var video by mutableStateOf<String?>(null); var tab by mutableStateOf<String?>(null)
+    /** Texto que chegou pelo Compartilhar de outro app. */
+    var shared by mutableStateOf<String?>(null)
+}
 
 class MainActivity : ComponentActivity() {
     private fun readIntent(i: android.content.Intent?) {
-        i?.getStringExtra("video")?.let { NavRequest.video = it }
-        i?.getStringExtra("tab")?.let { NavRequest.tab = it }
+        if (i?.action == android.content.Intent.ACTION_SEND) { NavRequest.shared = i.getStringExtra(android.content.Intent.EXTRA_TEXT) ?: ""; return }
+        // Só telas e vídeos que existem: um pedido estranho de outro app não derruba este.
+        i?.getStringExtra("video")?.takeIf { Regex("[\\w-]{11}").matches(it) }?.let { NavRequest.video = it }
+        i?.getStringExtra("tab")?.takeIf { t -> t == "player" || t == "config" || tabs.any { it.route == t } }?.let { NavRequest.tab = it }
     }
     override fun onNewIntent(intent: android.content.Intent) { super.onNewIntent(intent); readIntent(intent) }
 
@@ -533,7 +629,8 @@ class MainActivity : ComponentActivity() {
         val nightNow = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
         Hud.dark = when (savedTheme) { "dark" -> true; "light" -> false; else -> nightNow }
         applyBars(Hud.dark)
-        readIntent(intent)
+        // Só na primeira abertura: a tela recriada (tema, idioma) não abre de novo o mesmo vídeo.
+        if (savedInstanceState == null) readIntent(intent)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         setContent {
             val pref by App.app.prefs.flow.map { it.theme }.collectAsStateWithLifecycle(initialValue = savedTheme)
@@ -566,7 +663,8 @@ class MainActivity : ComponentActivity() {
                 c.addListener(listener)
                 PlayerHolder.controller = c
                 PlayerHolder.isPlaying = c.isPlaying
-                PlayerHolder.title = c.mediaMetadata.title?.toString()
+                if (!PlayerHolder.parked) PlayerHolder.title = c.mediaMetadata.title?.toString()
+                PlayerHolder.restoreSaved()
             }
         }, MoreExecutors.directExecutor())
     }
@@ -606,6 +704,12 @@ fun Root() {
         NavRequest.tab?.let { nav.navigate(it) { launchSingleTop = true }; NavRequest.tab = null }
         NavRequest.video?.let { nav.navigate("video/$it"); NavRequest.video = null }
     }
+    val sc = rememberCoroutineScope()
+    LaunchedEffect(NavRequest.shared) {
+        val text = NavRequest.shared ?: return@LaunchedEffect
+        NavRequest.shared = null
+        sc.launch { openShared(nav, text) } // fora do efeito, que recomeça quando o pedido é zerado
+    }
     Scaffold(
         containerColor = Hud.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -629,6 +733,24 @@ fun Root() {
             composable("video/{id}?pl={pl}", arguments = listOf(androidx.navigation.navArgument("pl") { type = androidx.navigation.NavType.StringType; nullable = true; defaultValue = null })) { VideoScreen(nav, it.arguments?.getString("id") ?: "", it.arguments?.getString("pl") == "1") }
             composable("player") { PlayerScreen(nav) }
         }
+    }
+}
+
+/** Abre no app o que veio pelo Compartilhar. */
+private suspend fun openShared(nav: NavHostController, text: String) {
+    fun toast(m: String) = android.widget.Toast.makeText(App.app, m, android.widget.Toast.LENGTH_LONG).show()
+    when (val l = SharedLink.parse(text)) {
+        is SharedLink.OfVideo -> {
+            // Vídeo que o app ainda não conhece: título, duração e canal chegam com a busca da própria tela do vídeo.
+            App.app.db.videos().insertNew(listOf(Video(l.id, "", "Vídeo do YouTube", 0, "https://i.ytimg.com/vi/${l.id}/mqdefault.jpg", VType.VIDEO, external = true)))
+            nav.navigate("video/${l.id}")
+        }
+        is SharedLink.OfPlaylist -> nav.navigate("ytlist/${l.id}?t=Playlist")
+        is SharedLink.OfChannel -> {
+            toast("Abrindo o canal...")
+            runCatching { Youtube.resolveChannel(l.url) }.onSuccess { nav.navigate("channel/${it.id}") }.onFailure { toast("Não achei esse canal. Confira a internet e tente de novo.") }
+        }
+        null -> toast("Não achei um link do YouTube nesse texto.")
     }
 }
 
@@ -659,17 +781,18 @@ private fun BottomBar(route: String?, go: (String) -> Unit) {
 private fun MiniPlayer(nav: NavHostController) {
     val c = PlayerHolder.controller ?: return
     val title = PlayerHolder.title ?: return
-    if (c.mediaItemCount == 0) return
+    val parked = PlayerHolder.parked
+    if (c.mediaItemCount == 0 && !parked) return
     Row(
-        Modifier.fillMaxWidth().background(Hud.bar).clickable { nav.navigate("player") }.padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().background(Hud.bar).clickable { PlayerHolder.resumeSaved(); nav.navigate("player") }.padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         PixelIcon(if (PlayerHolder.audioOnly) R.drawable.ic_audio else R.drawable.ic_video, 24.dp)
         Spacer(Modifier.width(10.dp))
-        Text(title, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+        Text(if (parked) "Continuar: $title" else title, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
         SleepChip()
         // Ícones de 48 dp no lugar de "Pausar" e "X": sobra mais espaço para o título.
-        IconButton({ if (c.isPlaying) c.pause() else c.play() }, Modifier.size(48.dp)) {
+        IconButton({ if (parked) PlayerHolder.resumeSaved() else if (c.isPlaying) c.pause() else c.play() }, Modifier.size(48.dp)) {
             Box(Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(Hud.accent), contentAlignment = Alignment.Center) {
                 if (PlayerHolder.isPlaying) Row(Modifier.semantics { contentDescription = "Pausar" }, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     repeat(2) { Box(Modifier.size(5.dp, 18.dp).background(OnGold)) }
