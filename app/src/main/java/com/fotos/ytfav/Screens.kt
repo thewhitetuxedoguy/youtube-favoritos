@@ -1162,6 +1162,10 @@ private fun AppUpdateBox(s: Settings) {
             scope.launch { SelfUpdate.checkAndInstall(ctx); busy = false }
         }, enabled = !busy, small = true)
         msg?.let { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp)) }
+        val pending by SelfUpdate.fallback.collectAsStateWithLifecycle()
+        if (pending != null && !busy) BlockButton("Abrir no instalador do Android", {
+            if (!SelfUpdate.openSystemInstaller(ctx)) SelfUpdate.status.value = "O arquivo baixado sumiu. Toque em Procurar atualização agora."
+        }, Modifier.padding(top = 6.dp), Btn.Ghost, small = true)
         SwitchRow("Atualizar o app sozinho", "Procura versão nova uma vez por dia, no Wi-Fi, e só instala com o app fechado. " +
             "Cada versão tem uns 95 MB. Na primeira vez o Android pede confirmação; depois, no Android 12 ou mais novo, costuma instalar sem perguntar.",
             s.appAuto) { v -> scope.launch { app.prefs.setAppAuto(v) } }

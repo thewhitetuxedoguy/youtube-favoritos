@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.FileProvider
 import androidx.work.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,11 +102,64 @@ object SelfUpdate {
         val file = try { download(app, rel) } catch (e: Throwable) { return@withLock done("O download da versão ${rel.version} falhou: ${e.message ?: "sem internet"}") }
         val bad = verify(app, file)
         if (bad != null) { file.delete(); return@withLock done("Não instalei a versão ${rel.version}: $bad") }
-        try { install(app, file, rel.version) } catch (e: Throwable) { return@withLock done("Não consegui instalar: ${e.message}") }
+        fallback.value = file
+        // Xiaomi, Redmi e Poco costumam recusar o pedido direto: com você na tela, vai direto ao instalador do sistema.
+        if (!auto && pickyInstaller && openSystemInstaller(app)) {
+            fallbackOpened.add(rel.version)
+            return@withLock done("Abri o instalador do sistema. Toque em Instalar para ir de $have para ${rel.version}.")
+        }
+        try { install(app, file, rel.version) } catch (e: Throwable) {
+            onDirectInstallRefused(app, rel.version)
+            return@withLock status.value ?: "Não consegui instalar: ${e.message}"
+        }
         done("Atualizando de $have para ${rel.version}. O app vai fechar e abrir na versão nova.")
     }
 
     private fun done(m: String): String { status.value = m; return m }
+
+    /* ---- Plano B: quando o instalador do Android recusa o pedido do app (comum em Xiaomi, Redmi e Poco), ---- */
+    /* ---- o APK já baixado e conferido vai para o instalador do sistema, o mesmo de instalar à mão.        ---- */
+
+    /** APK conferido da última tentativa, para o plano B. Null quando não há nada pendente. */
+    val fallback = MutableStateFlow<File?>(null)
+    /** Versões em que o plano B já abriu sozinho uma vez (para não abrir de novo se você cancelar lá). */
+    private val fallbackOpened = mutableSetOf<String>()
+
+    /** Celulares cujo sistema costuma recusar a instalação feita por outro app. */
+    val pickyInstaller: Boolean get() = Build.MANUFACTURER.lowercase() in setOf("xiaomi", "redmi", "poco") ||
+        Build.BRAND.lowercase() in setOf("xiaomi", "redmi", "poco")
+
+    /** Pedido para o instalador do sistema abrir o APK. Null se o arquivo sumiu ou não confere mais. */
+    fun systemInstallIntent(ctx: Context, apk: File? = fallback.value): Intent? {
+        if (apk == null || !apk.isFile) return null
+        if (verify(ctx, apk) != null) return null
+        val uri = runCatching { FileProvider.getUriForFile(ctx, ctx.packageName + ".update", apk) }.getOrNull() ?: return null
+        return Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    /** Abre o instalador do sistema com o APK pendente. Devolve false se não deu. */
+    fun openSystemInstaller(ctx: Context): Boolean {
+        val i = systemInstallIntent(ctx) ?: return false
+        return runCatching { ctx.startActivity(i) }.isSuccess
+    }
+
+    /**
+     * O instalador do Android recusou o pedido direto. Com o app na tela, abre o instalador do sistema uma vez;
+     * fora dela, deixa uma notificação que abre esse instalador.
+     */
+    internal fun onDirectInstallRefused(ctx: Context, version: String) {
+        val i = systemInstallIntent(ctx)
+        if (i == null) { status.value = "O Android recusou a atualização para a versão $version. Toque em Procurar atualização agora para tentar de novo."; return }
+        val first = fallbackOpened.add(version)
+        if (first && NewPipe.visible && runCatching { ctx.startActivity(i) }.isSuccess) {
+            status.value = "O Android recusou a instalação direta, então abri o instalador do sistema. Toque em Instalar para ir para a versão $version."
+            return
+        }
+        status.value = "O Android recusou a instalação direta da versão $version. Toque em Abrir no instalador do Android."
+        val tap = PendingIntent.getActivity(ctx, 77103, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        notify(ctx, "Atualização do YouTube Favoritos pronta", "Toque para instalar a versão $version pelo instalador do Android.", tap)
+    }
 
     private suspend fun download(ctx: Context, rel: Release): File = withContext(Dispatchers.IO) {
         val dir = File(ctx.cacheDir, "selfupdate").apply { mkdirs() }
@@ -224,14 +278,16 @@ class SelfUpdateReceiver : BroadcastReceiver() {
             PackageInstaller.STATUS_SUCCESS -> {
                 SelfUpdate.cancelNotification(ctx)
                 File(ctx.cacheDir, "selfupdate").listFiles()?.forEach { it.delete() }
+                SelfUpdate.fallback.value = null
                 SelfUpdate.status.value = "Atualizado para a versão $version."
                 SelfUpdate.notify(ctx, "YouTube Favoritos atualizado", "Agora na versão $version.", null)
             }
-            PackageInstaller.STATUS_FAILURE_ABORTED -> SelfUpdate.status.value = "Atualização cancelada."
+            // Cancelada: pode ter sido você, ou o sistema do celular barrando o pedido direto (Xiaomi). Tenta o plano B.
+            PackageInstaller.STATUS_FAILURE_ABORTED, PackageInstaller.STATUS_FAILURE_BLOCKED -> SelfUpdate.onDirectInstallRefused(ctx, version)
             PackageInstaller.STATUS_FAILURE_CONFLICT, PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> SelfUpdate.status.value =
                 "O Android recusou a versão $version: a assinatura não bate com a do app instalado."
             PackageInstaller.STATUS_FAILURE_STORAGE -> SelfUpdate.status.value = "Sem espaço para instalar a atualização."
-            else -> SelfUpdate.status.value = "A atualização falhou" + (i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)?.let { ": $it" } ?: ".")
+            else -> SelfUpdate.onDirectInstallRefused(ctx, version)
         }
     }
 }

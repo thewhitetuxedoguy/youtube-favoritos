@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Só a pasta onde fica o APK baixado da atualização, para o instalador do sistema poder ler. -->
+<paths>
+    <cache-path name="selfupdate" path="selfupdate/" />
+</paths>
