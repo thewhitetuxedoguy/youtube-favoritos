@@ -4,13 +4,17 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import androidx.room.Room
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.memory.MemoryCache
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-class App : Application() {
+class App : Application(), SingletonImageLoader.Factory {
     val db by lazy { Room.databaseBuilder(this, AppDb::class.java, "ytfav.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build() }
     val prefs by lazy { Prefs(this) }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -38,6 +42,14 @@ class App : Application() {
         NewPipe.init(this)
         SelfUpdate.schedule(this)
     }
+
+    /**
+     * Imagens na memória: 48 MB, umas 140 miniaturas. Sem isso o limite seria 20% da memória grande que o app pede para o
+     * vídeo (uns 100 MB), e o Android fecharia o app mais cedo em segundo plano.
+     */
+    override fun newImageLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(context)
+        .memoryCache { MemoryCache.Builder().maxSizeBytes(48L * 1024 * 1024).build() }
+        .build()
 
     private val initLock = Mutex()
     @Volatile var ytReady = false; private set

@@ -2,12 +2,16 @@ package com.fotos.ytfav
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
@@ -42,7 +46,7 @@ object NpExtract {
     suspend fun fetch(id: String, height: Int): Streams.Stream = withContext(Dispatchers.IO) {
         init()
         val t0 = System.currentTimeMillis()
-        val info = StreamInfo.getInfo(ServiceList.YouTube, Youtube.watchUrl(id))
+        val info = info(id) { ensureActive() }
 
         Regex("/channel/(UC[\\w-]{22})").find(info.uploaderUrl ?: "")?.groupValues?.get(1)?.let { ch -> runCatching { App.app.db.videos().fillChannel(id, ch) } }
 
@@ -102,6 +106,53 @@ object NpExtract {
             bestV?.headers ?: emptyMap(), bestA?.headers ?: emptyMap(), pUrl?.let { headersFor(it) } ?: emptyMap(), all)
     }
 
+    /** Atalhos da busca curta. O que ela guarda fica no celular, então vale também para o primeiro vídeo depois de abrir o app. */
+    private val quick = QuickLinks(object : QuickLinks.Store {
+        private val mem = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+        // Nos testes não existe o app: guarda só na memória.
+        private fun prefs() = runCatching { App.app.getSharedPreferences("busca-curta", android.content.Context.MODE_PRIVATE) }.getOrNull()
+        override fun get(key: String) = mem[key] ?: prefs()?.let { p -> p.getString(key, null)?.let { (p.getLong("$key-em", 0) to it).also { v -> mem[key] = v } } }
+        override fun put(key: String, value: Pair<Long, String>?) {
+            if (value == null) mem.remove(key) else mem[key] = value
+            prefs()?.edit()?.apply { if (value == null) remove(key).remove("$key-em") else putString(key, value.second).putLong("$key-em", value.first) }?.apply()
+        }
+    })
+    /** A busca curta desta thread: só ela usa os atalhos. */
+    private val inQuick = ThreadLocal<QuickLinks.Search>()
+    /** A busca curta está valendo? O teste com o YouTube de verdade mostra isto. */
+    internal val quickOn get() = quick.on
+
+    /** Só os pedidos que trazem os links; se não der certo, a busca completa do extrator. */
+    private fun info(id: String, stillWanted: () -> Unit): StreamInfo {
+        val url = Youtube.watchUrl(id)
+        val search = if (quick.on) quick.Search() else null
+        if (search != null) {
+            inQuick.set(search)
+            try { return StreamInfo.getInfo(ServiceList.YouTube, url).also { search.worked() } }
+            catch (e: Exception) {
+                val full = tryFull(e, search.reused)
+                if (full || e is SignInConfirmNotBotException) quick.forget()
+                if (!full) throw e
+                Log.w(TAG, "a busca curta falhou em $id, indo para a completa", e)
+            } finally { inQuick.remove() }
+        }
+        stillWanted()
+        return StreamInfo.getInfo(ServiceList.YouTube, url).also { search?.missed() }
+    }
+
+    /**
+     * Vale repetir com a busca completa? Não quando a internet caiu, quando o YouTube pediu uma pausa ou quando a resposta é
+     * definitiva (privado, pago, bloqueado no país). Um aviso de robô só vale outra tentativa se a identificação era antiga.
+     */
+    internal fun tryFull(e: Throwable, reused: Boolean): Boolean {
+        val chain = generateSequence(e) { it.cause }.take(8).toList()
+        if (chain.any { it is QuickLinks.Skipped }) return true
+        if (chain.any { it is java.io.IOException || it is ReCaptchaException }) return false
+        if (e is SignInConfirmNotBotException) return reused
+        if (e is ContentNotAvailableException) return reused && e.javaClass == ContentNotAvailableException::class.java
+        return true
+    }
+
     /**
      * Vídeos dos últimos 2 dias pela página do canal, para quando o RSS do YouTube não responde. Os mais antigos ficam
      * de fora: a data aqui é aproximada ("há 3 dias") e eles entrariam nas Novidades como se fossem novos.
@@ -124,6 +175,8 @@ object NpExtract {
     /** O que o extrator usa para falar com o YouTube. */
     private object Http : Downloader() {
         override fun execute(request: Request): Response {
+            val search = inQuick.get()
+            search?.answer(request.url())?.let { return Response(200, "OK", mapOf("Content-Type" to listOf("application/json")), it, request.url()) }
             val c = (URL(request.url()).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000; readTimeout = 20_000
                 requestMethod = request.httpMethod()
@@ -134,9 +187,10 @@ object NpExtract {
             try {
                 request.dataToSend()?.let { body -> c.doOutput = true; c.outputStream.use { it.write(body) } }
                 val code = c.responseCode
-                if (code == 429) throw org.schabi.newpipe.extractor.exceptions.ReCaptchaException("O YouTube pediu verificação", request.url())
+                if (code == 429) throw ReCaptchaException("O YouTube pediu verificação", request.url())
                 val stream = if (code >= 400) c.errorStream else c.inputStream
                 val body = stream?.bufferedReader()?.use { it.readText() }
+                search?.keep(request.url(), code, body)
                 val headers = c.headerFields.filterKeys { it != null }
                 return Response(code, c.responseMessage ?: "", headers, body, c.url.toString())
             } finally { c.disconnect() }

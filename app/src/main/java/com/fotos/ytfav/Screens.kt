@@ -380,7 +380,15 @@ fun ChannelDialog(ch: Channel, close: () -> Unit) {
                 }, Modifier.fillMaxWidth(), Btn.Danger, small = true)
             }
         },
-        confirmButton = { BlockButton("Salvar", { scope.launch { app.db.channels().upsert(c.copy(groupName = c.groupName?.trim()?.ifBlank { null })); Scheduler.syncVip(app); close() } }, small = true) },
+        confirmButton = { BlockButton("Salvar", {
+            scope.launch {
+                val new = c.copy(groupName = c.groupName?.trim()?.ifBlank { null })
+                app.db.channels().upsert(new); Scheduler.syncVip(app)
+                // Escondidos, os Shorts não são lidos: ao mostrar, busca na hora em vez de esperar a próxima checagem.
+                if (new.showShorts && !ch.showShorts) app.scope.launch(Dispatchers.IO) { runCatching { Checker.syncChannel(app, new, full = true) } }
+                close()
+            }
+        }, small = true) },
         dismissButton = { TextButton(close) { Text("Cancelar") } },
     )
 }

@@ -226,12 +226,29 @@ object Checker {
     /** Uma checagem por canal de cada vez: a manual, a automática e a do VIP não avisam o mesmo vídeo duas vezes. */
     private val locks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
-    suspend fun syncChannel(app: App, ch: Channel): List<Pair<Video, String>> {
-        val entries = Youtube.fetchChannel(ch.id)
-        return locks.getOrPut(ch.id) { kotlinx.coroutines.sync.Mutex() }.withLock { saveEntries(app, ch, entries) }
+    /** [full]: lê as listas por tipo mesmo que o RSS geral diga que não há nada novo. */
+    suspend fun syncChannel(app: App, ch: Channel, full: Boolean = false): List<Pair<Video, String>> {
+        val dao = app.db.videos()
+        val now = System.currentTimeMillis()
+        val st = store()
+        // Os Shorts estavam escondidos (e sem leitura) e agora aparecem: os antigos entram como vistos.
+        val shortsBack = ch.showShorts && st.getBoolean("semShorts:${ch.id}", false)
+        // Uma vez por dia a leitura é completa, mesmo que o RSS geral diga que não há nada novo.
+        val fullDue = now - st.getLong("completa:${ch.id}", 0) !in 0 until FULL_MS
+        val nothingNew: suspend (List<FeedEntry>) -> Boolean = { entries ->
+            val ids = entries.map { it.id }
+            // O que você abriu pela pesquisa ainda não conta como do canal: precisa entrar nas Novidades.
+            Youtube.nothingNew(entries, dao.presentAmong(ids).toSet() - dao.externalAmong(ch.id, ids).toSet(), ch.showShorts)
+        }
+        val r = Youtube.fetchChannel(ch.id, ch.showShorts, nothingNew.takeIf { !full && !fullDue })
+        val found = locks.getOrPut(ch.id) { kotlinx.coroutines.sync.Mutex() }.withLock { saveEntries(app, ch, r.entries, shortsBack) }
+        if (r.full) st.edit().putLong("completa:${ch.id}", now)
+            .putBoolean("semShorts:${ch.id}", !ch.showShorts || (shortsBack && r.entries.none { it.second == VType.SHORT })).apply()
+        return found
     }
+    private const val FULL_MS = 20 * 3600_000L
 
-    private suspend fun saveEntries(app: App, ch: Channel, entries: List<Pair<FeedEntry, Int>>): List<Pair<Video, String>> {
+    private suspend fun saveEntries(app: App, ch: Channel, entries: List<Pair<FeedEntry, Int>>, shortsBack: Boolean): List<Pair<Video, String>> {
         val dao = app.db.videos()
         val first = !dao.hasAny(ch.id)
         val cutoff = System.currentTimeMillis() - 2 * 86_400_000L
@@ -255,7 +272,8 @@ object Checker {
         }
         val existing = dao.presentAmong(ids).toHashSet()
         val fresh = entries.filter { it.first.id !in existing }.map { (e, t) ->
-            Video(e.id, ch.id, e.title, e.published, e.thumb, t, seen = first && e.published < cutoff)
+            Video(e.id, ch.id, e.title, e.published, e.thumb, t,
+                seen = (first || (shortsBack && t == VType.SHORT)) && e.published < cutoff)
         }
         if (fresh.isEmpty()) return news
         // Só avisa o que de fato entrou no banco.

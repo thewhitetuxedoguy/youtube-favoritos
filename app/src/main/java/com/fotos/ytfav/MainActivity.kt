@@ -622,7 +622,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Deixa os arquivos do yt-dlp (a reserva) e o cache de links prontos, sem abrir o Python nem buscar nada.
         App.app.scope.launch { runCatching { App.app.ensureYtDlp() } }
-        App.app.scope.launch { runCatching { Streams.dropOldFlags(); Streams.warm(App.app) } }
+        App.app.scope.launch { runCatching { Streams.dropOldFlags(); Streams.tidy(App.app) } }
         // Aparência guardada numa cópia rápida, lida sem travar a abertura (antes esperava o banco de preferências).
         val ui = getSharedPreferences("ui", MODE_PRIVATE)
         val savedTheme = ui.getString("theme", null) ?: "system"

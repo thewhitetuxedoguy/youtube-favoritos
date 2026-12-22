@@ -14,6 +14,8 @@ class ExtratorTest {
         val ids = listOf("jNQXAC9IVRw", "dQw4w9WgXcQ", "aqz-KE-bpKQ")
         val errors = ids.mapNotNull { id -> runCatching { check(id) }.exceptionOrNull()?.let { "$id: $it" } }
         errors.forEach { println("EXTRATOR $it") }
+        // Se a busca curta parar de funcionar com um extrator novo, o app usa a completa: mais lenta, mas toca. Só avisa.
+        println("EXTRATOR busca curta: " + if (NpExtract.quickOn) "funcionando" else "NÃO FUNCIONA, o app vai usar a completa")
         // Um vídeo pode falhar por motivo dele; dois, não.
         assertTrue(errors.joinToString("\n"), errors.size <= 1)
     }

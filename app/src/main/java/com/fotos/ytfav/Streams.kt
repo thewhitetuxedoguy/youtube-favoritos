@@ -101,65 +101,61 @@ object Streams {
 
     private val cache = ConcurrentHashMap<String, Stream>()
     private val searches = SharedSearch<Stream>()
-    private var loaded = false
-    private fun file(ctx: Context) = File(ctx.filesDir, "streams2.json").also { File(ctx.filesDir, "streams.json").delete() }
+    /** Links guardados no celular. A trava deste objeto vale para o arquivo e a memória juntos. */
+    private val files by lazy { LinkFiles(File(App.app.noBackupFilesDir, "links")) }
 
-    @Synchronized private fun load(ctx: Context) {
-        if (loaded) return; loaded = true
-        runCatching {
-            val o = JSONObject(file(ctx).readText())
-            o.keys().forEach { k ->
-                val j = o.getJSONObject(k)
-                fun m(k: String) = j.optJSONObject(k)?.let { h -> h.keys().asSequence().associateWith { h.getString(it) } } ?: emptyMap()
-                val hm = m("h")
-                val s = Stream(k, j.optString("t"), j.optInt("d"), j.optString("th").ifBlank { null }, hm,
-                    j.optString("v").ifBlank { null }, j.optString("a").ifBlank { null }, j.optString("f").ifBlank { null },
-                    j.optInt("fh"), j.optInt("hh"), j.getLong("e"), m("vh"), m("ah"), m("fhh"),
-                    j.optJSONArray("fm")?.let { a -> (0 until a.length()).mapNotNull { runCatching { fmtFrom(a.getJSONObject(it)) }.getOrNull() } } ?: emptyList())
-                if (s.valid()) cache[k] = s
+    private fun toJson(s: Stream) = JSONObject().put("t", s.title).put("d", s.duration).put("th", s.thumb ?: "")
+        .put("h", JSONObject(s.headers)).put("v", s.video ?: "").put("a", s.audio ?: "").put("f", s.fast ?: "")
+        .put("fh", s.fastHeight).put("hh", s.height).put("e", s.expireAt)
+        .put("vh", JSONObject(s.vh)).put("ah", JSONObject(s.ah)).put("fhh", JSONObject(s.fh))
+        .put("fm", org.json.JSONArray().apply { s.fmts.forEach { put(fmtJson(it)) } })
+
+    private fun fromJson(id: String, j: JSONObject): Stream {
+        fun m(k: String) = j.optJSONObject(k)?.let { h -> h.keys().asSequence().associateWith { h.getString(it) } } ?: emptyMap()
+        return Stream(id, j.optString("t"), j.optInt("d"), j.optString("th").ifBlank { null }, m("h"),
+            j.optString("v").ifBlank { null }, j.optString("a").ifBlank { null }, j.optString("f").ifBlank { null },
+            j.optInt("fh"), j.optInt("hh"), j.getLong("e"), m("vh"), m("ah"), m("fhh"),
+            j.optJSONArray("fm")?.let { a -> (0 until a.length()).mapNotNull { runCatching { fmtFrom(a.getJSONObject(it)) }.getOrNull() } } ?: emptyList())
+    }
+
+    /** Traz para a memória o link guardado deste vídeo, se houver. Lê só o arquivo dele, fora da tela. */
+    private suspend fun load(id: String) {
+        if (cache.containsKey(id)) return
+        withContext(Dispatchers.IO) {
+            // Com a mesma trava do [invalidate]: um link recusado não volta do arquivo.
+            synchronized(files) {
+                val text = files.read(id)
+                val s = text?.let { runCatching { fromJson(id, JSONObject(it)) }.getOrNull() }
+                if (s != null && s.valid()) cache.putIfAbsent(id, s) else if (text != null) files.delete(id)
             }
         }
     }
 
-    /** Grava o cache em segundo plano, juntando gravações seguidas numa só. */
-    private val saving = java.util.concurrent.atomic.AtomicBoolean(false)
-    private fun saveLater(ctx: Context) {
-        if (!saving.compareAndSet(false, true)) return
+    /** Grava em segundo plano o link que acabou de chegar. A live fica de fora: o link dela dura pouco. */
+    private fun saveLater(id: String) {
         App.app.scope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(1500)
-            saving.set(false)
-            save(ctx)
+            synchronized(files) { cache[id]?.takeIf { it.hls == null && it.valid() }?.let { files.write(id, toJson(it).toString(), it.expireAt) } }
         }
     }
 
-    /** Lê o cache do disco fora da tela, para o toque não travar. */
-    suspend fun warm(ctx: Context) { if (!loaded) withContext(Dispatchers.IO) { load(ctx) } }
-
-    @Synchronized private fun save(ctx: Context) {
-        runCatching {
-            val o = JSONObject()
-            // Guarda só os 30 mais recentes que ainda valem: o arquivo não cresce com o uso.
-            cache.values.filter { it.valid() && it.hls == null }.sortedByDescending { it.expireAt }.take(30).forEach { s ->
-                o.put(s.videoId, JSONObject().put("t", s.title).put("d", s.duration).put("th", s.thumb ?: "")
-                    .put("h", JSONObject(s.headers)).put("v", s.video ?: "").put("a", s.audio ?: "").put("f", s.fast ?: "")
-                    .put("fh", s.fastHeight).put("hh", s.height).put("e", s.expireAt)
-                    .put("vh", JSONObject(s.vh)).put("ah", JSONObject(s.ah)).put("fhh", JSONObject(s.fh))
-                    .put("fm", org.json.JSONArray().apply { s.fmts.forEach { put(fmtJson(it)) } }))
-            }
-            file(ctx).writeText(o.toString())
-        }
+    /** Ao abrir o app: tira os links vencidos e o arquivo único das versões até a 1.42. */
+    fun tidy(ctx: Context) {
+        File(ctx.filesDir, "streams.json").delete(); File(ctx.filesDir, "streams2.json").delete()
+        files.prune()
     }
 
     suspend fun cached(ctx: Context, id: String, height: Int): Stream? {
-        warm(ctx)
+        load(id)
         // Margem de 20 min para não começar a tocar um link prestes a expirar.
         return cache[id]?.takeIf { it.valid(System.currentTimeMillis() + 20 * 60_000) && it.height == height }
     }
 
-    fun invalidate(id: String) { cache.remove(id) }
+    fun invalidate(id: String) {
+        synchronized(files) { cache.remove(id); files.delete(id) }
+    }
 
     /** Lista de formatos guardada deste vídeo, mesmo com o link já vencido (os formatos não mudam). */
-    suspend fun formatsOf(ctx: Context, id: String): Stream? { warm(ctx); return cache[id] }
+    suspend fun formatsOf(ctx: Context, id: String): Stream? { load(id); return cache[id] }
 
     /** Quando vence o link guardado deste vídeo (null se não houver). */
     fun expireAt(id: String): Long? = cache[id]?.expireAt
@@ -254,7 +250,7 @@ object Streams {
             if (st != null) {
                 npIds += id; lastSource = "NewPipe"
                 if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
-                cache[id] = st; trimMemory(id); saveLater(ctx)
+                cache[id] = st; trimMemory(id); saveLater(id)
                 if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
                 return st
             }
@@ -286,7 +282,7 @@ object Streams {
         val st = s!!
         lastSource = "yt-dlp"
         if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
-        cache[id] = st; trimMemory(id); saveLater(ctx)
+        cache[id] = st; trimMemory(id); saveLater(id)
         // Guarda o título na língua original (a lista do YouTube pode vir traduzida).
         if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
         return st

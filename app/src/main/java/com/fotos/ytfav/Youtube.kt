@@ -65,12 +65,22 @@ object Youtube {
     fun channelFeed(id: String): Feed? = http("https://www.youtube.com/feeds/videos.xml?channel_id=$id").let { (c, b) -> if (c == 200) parseFeed(b) else null }
     fun playlistFeed(pl: String): Feed? = http("https://www.youtube.com/feeds/videos.xml?playlist_id=$pl").let { (c, b) -> if (c == 200) parseFeed(b) else null }
 
-    /** Lê o que há de novo num canal, já separado por tipo. */
-    fun fetchChannel(channelId: String): List<Pair<FeedEntry, Int>> {
+    /** O que veio de um canal. [full]: as listas por tipo foram lidas (e não só o RSS geral). */
+    class ChannelRead(val entries: List<Pair<FeedEntry, Int>>, val full: Boolean)
+
+    /**
+     * Lê o que há de novo num canal, já separado por tipo.
+     * [nothingNew] olha o RSS geral do canal (um pedido só) e diz se dá para parar ali; null vai direto para as listas por tipo.
+     * [shorts]: sem os Shorts, a lista deles não é lida.
+     */
+    suspend fun fetchChannel(channelId: String, shorts: Boolean, nothingNew: (suspend (List<FeedEntry>) -> Boolean)?): ChannelRead {
+        val general = if (nothingNew == null) null else runCatching { channelFeed(channelId) }.getOrNull()
+        if (general != null && nothingNew != null && nothingNew(general.entries)) return ChannelRead(emptyList(), false)
         val rest = channelId.removePrefix("UC")
         val out = LinkedHashMap<String, Pair<FeedEntry, Int>>()
         var videosOk = false
         for ((prefix, type) in listOf("UULF" to VType.VIDEO, "UUSH" to VType.SHORT, "UULV" to VType.LIVE)) {
+            if (type == VType.SHORT && !shorts) continue
             val f = runCatching { playlistFeed(prefix + rest) }.getOrNull() ?: continue
             if (type == VType.VIDEO) videosOk = true
             f.entries.forEach { if (!out.containsKey(it.id)) out[it.id] = it to type }
@@ -78,11 +88,20 @@ object Youtube {
         // A lista de vídeos não respondeu (falha do YouTube, ou canal só de Shorts ou lives): lê o RSS geral do canal e,
         // se ele também falhar, a página do canal pelo extrator do NewPipe. Falhando tudo, o canal conta como erro.
         if (!videosOk) {
-            val f = runCatching { channelFeed(channelId) }.getOrNull()
+            val f = general ?: runCatching { channelFeed(channelId) }.getOrNull()
             if (f != null) f.entries.forEach { if (!out.containsKey(it.id)) out[it.id] = it to (if (it.isShortLink) VType.SHORT else VType.VIDEO) }
             else NpExtract.recentVideos(channelId).forEach { if (!out.containsKey(it.id)) out[it.id] = it to VType.VIDEO }
         }
-        return out.values.toList()
+        return ChannelRead(out.values.toList(), videosOk)
+    }
+
+    /**
+     * O RSS geral do canal mostra que nada mudou? Só se houver nele algum vídeo já guardado (senão pode ter saído mais do que
+     * cabe na lista) e nenhum desconhecido. Shorts escondidos não contam: eles não são guardados.
+     */
+    fun nothingNew(entries: List<FeedEntry>, known: Set<String>, shorts: Boolean): Boolean {
+        val l = if (shorts) entries else entries.filter { !it.isShortLink }
+        return l.isNotEmpty() && l.all { it.id in known }
     }
 
     private val ucRe = Regex("(UC[\\w-]{22})")
