@@ -199,6 +199,8 @@ interface VideoDao {
     @Query("SELECT EXISTS(SELECT 1 FROM videos WHERE channelId = :ch AND external = 0)") suspend fun hasAny(ch: String): Boolean
     /** Só os IDs que o RSS trouxe: em vez de reler todos os vídeos do canal a cada checagem. */
     @Query("SELECT id FROM videos WHERE id IN (:ids)") suspend fun presentAmong(ids: List<String>): List<String>
+    /** Vídeos marcados como vistos, para a etiqueta VISTO nas grades de canal, playlist e pesquisa. */
+    @Query("SELECT id FROM videos WHERE seen = 1") fun seenIds(): Flow<List<String>>
     @Query("SELECT id FROM videos WHERE id IN (:ids) AND (channelId = :ch OR channelId = '') AND external = 1") suspend fun externalAmong(ch: String, ids: List<String>): List<String>
     /** Vídeo que você abriu pela busca e agora apareceu no RSS: ganha a data, o canal e o tipo de lá, sem perder posição, visto ou playlists. */
     @Query("UPDATE videos SET external = 0, channelId = :ch, published = :published, type = :type, thumbnail = COALESCE(:thumb, thumbnail), foundAt = :now WHERE id = :id")

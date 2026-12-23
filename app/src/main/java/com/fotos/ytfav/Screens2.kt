@@ -1,5 +1,6 @@
 package com.fotos.ytfav
 
+import kotlinx.coroutines.flow.map
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Close
@@ -141,10 +142,11 @@ fun PagedGrid(pager: Pager, loadingText: String, header: @Composable () -> Unit 
     val nearEnd by remember { derivedStateOf { (state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= state.layoutInfo.totalItemsCount - 6 } }
     LaunchedEffect(nearEnd, pager.items.size) { if (nearEnd && pager.items.isNotEmpty()) pager.load() }
     val shown = if (pager.items.isEmpty()) pager.preview else pager.items
+    val seenIds by remember { app.db.videos().seenIds().map { it.toHashSet() } }.collectAsStateWithLifecycle(initialValue = emptySet())
     LazyVerticalGrid(GridCells.Fixed(2), state = state, contentPadding = PaddingValues(12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item(span = { GridItemSpan(2) }) { header() }
-        itemsIndexed(shown, key = { _, it -> it.id }) { _, it -> GridTile(it) { onItem(it) } }
+        itemsIndexed(shown, key = { _, it -> it.id }) { _, it -> GridTile(it, seen = !it.isChannel && !it.isPlaylist && it.id in seenIds) { onItem(it) } }
         if (pager.loading) item(span = { GridItemSpan(2) }) { LoadingRow(if (pager.keep != null && pager.scanned > 0) "Procurando vídeos que caibam no filtro... (${pager.scanned} vistos)"
             else if (shown.isEmpty()) loadingText else if (pager.items.isEmpty()) "Buscando a lista completa..." else "Carregando mais...") }
         pager.error?.let { e -> item(span = { GridItemSpan(2) }) { ErrorRow(e) { pager.load() } } }
@@ -154,7 +156,7 @@ fun PagedGrid(pager: Pager, loadingText: String, header: @Composable () -> Unit 
 }
 
 @Composable
-private fun GridTile(it: Browse.Item, onClick: () -> Unit) {
+private fun GridTile(it: Browse.Item, seen: Boolean = false, onClick: () -> Unit) {
     Column(Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onClick)) {
         Box {
             AsyncImage(it.thumb, null, Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)).background(Hud.primaryLight), contentScale = ContentScale.Crop)
@@ -164,6 +166,8 @@ private fun GridTile(it: Browse.Item, onClick: () -> Unit) {
                     color = Color.White, style = MaterialTheme.typography.labelMedium)
             }
             if (it.membersOnly) Box(Modifier.align(Alignment.TopStart).padding(4.dp)) { Tag("SÓ MEMBROS", StateColor.members) }
+            // Visto: etiqueta verde no canto oposto ao de só membros.
+            if (seen) Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) { Tag("VISTO", StateColor.seen) }
         }
         Spacer(Modifier.height(4.dp))
         Text(it.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
