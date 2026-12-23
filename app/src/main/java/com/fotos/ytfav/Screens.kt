@@ -838,15 +838,19 @@ fun ConfigScreen(nav: NavHostController) {
 
         ConfigSection("Sistema")
         key(tick) { PermissionsBox(ctx) }
+        GameBox(Modifier.fillMaxWidth()) {
+            Text("Diagnóstico de bateria", style = MaterialTheme.typography.titleMedium)
+            Text("Quanto processador cada parte do app usou desde que ele abriu. Se a bateria cair de novo, um print daqui mostra o culpado.",
+                style = MaterialTheme.typography.bodySmall, color = Hud.textMuted)
+            Text(remember(tick) { runCatching { CpuDiag.text() }.getOrDefault("Não consegui ler agora.") },
+                style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
+        }
         BackupBox()
         AppUpdateBox(s)
 
         GameBox(Modifier.fillMaxWidth()) {
             Text("yt-dlp", style = MaterialTheme.typography.titleMedium)
             Text("Versão: ${ytVersion ?: "carregando..."}", style = MaterialTheme.typography.bodyMedium)
-            // Diagnóstico de bateria: quanto o app trabalhou desde que abriu (o Python do yt-dlp não entra na conta).
-            Text("Desde que o app abriu: ${Streams.fetches.get()} buscas de link, %d min de processador".format(android.os.Process.getElapsedCpuTime() / 60_000),
-                style = MaterialTheme.typography.bodySmall, color = Hud.textMuted)
             Spacer(Modifier.height(8.dp))
             BlockButton("Atualizar yt-dlp", {
                 ytMsg = "Atualizando..."
