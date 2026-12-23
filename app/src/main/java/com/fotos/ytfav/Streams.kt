@@ -159,6 +159,10 @@ object Streams {
 
     /** Quando vence o link guardado deste vídeo (null se não houver). */
     fun expireAt(id: String): Long? = cache[id]?.expireAt
+    /** O vídeo está tocando como live (lista HLS): o próprio player renova a lista, não há link a trocar. */
+    fun isLive(id: String): Boolean = cache[id]?.hls != null
+    /** Buscas de link desde que o app abriu (para o diagnóstico de bateria nas Configurações). */
+    val fetches = java.util.concurrent.atomic.AtomicInteger(0)
 
     /** Na memória: tira os links vencidos e guarda no máximo 40, mantendo o vídeo atual. */
     private fun trimMemory(keep: String) {
@@ -228,6 +232,7 @@ object Streams {
     suspend fun get(ctx: Context, id: String, height: Int, fresh: Boolean = false, pid: String? = null): Stream {
         if (!fresh) cached(ctx, id, height)?.let { return it }
         return searches.run(id) {
+            fetches.incrementAndGet()
             try { search(ctx, id, height, fresh, pid) } catch (e: Throwable) {
                 if (isMembersOnly(e)) runCatching { App.app.db.videos().setMembersOnly(id, true) }
                 throw e

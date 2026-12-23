@@ -55,12 +55,21 @@ object Links {
         return true
     }
 
-    /** Link do vídeo que está tocando perto de vencer (menos de 20 min): renova antes. */
+    /**
+     * Link do vídeo que está tocando perto de vencer (menos de 20 min): renova antes.
+     * Antes da 1.46 isto se repetia a cada minuto quando a renovação não trocava nenhum link (sempre numa live,
+     * e às vezes quando o link novo vinha de outro jeito de buscar), e cada vez era uma busca completa no YouTube:
+     * horas de processador em segundo plano. Agora: nunca em live, no máximo a cada 10 min e até 3 falhas por vídeo.
+     */
     fun renewIfNeeded(id: String?) {
         if (id == null || id.startsWith("file:") || Streams.backgroundPaused()) return
+        if (Streams.isLive(id)) return
+        val now = System.currentTimeMillis()
         val exp = Streams.expireAt(id) ?: return
-        if (System.currentTimeMillis() - (lastOk[id] ?: 0) < 10 * 60_000L) return
-        if (exp - System.currentTimeMillis() < 20 * 60_000L && owner.containsValue(id)) refresh(id)
+        if (now - (lastOk[id] ?: 0) < 10 * 60_000L) return
+        if (now - (lastTry[id] ?: 0) < 10 * 60_000L) return
+        if ((fails[id] ?: 0) >= 3) return
+        if (exp - now < 20 * 60_000L && owner.containsValue(id)) refresh(id)
     }
 
     fun refresh(id: String) {

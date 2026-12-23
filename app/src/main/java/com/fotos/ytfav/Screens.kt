@@ -844,6 +844,9 @@ fun ConfigScreen(nav: NavHostController) {
         GameBox(Modifier.fillMaxWidth()) {
             Text("yt-dlp", style = MaterialTheme.typography.titleMedium)
             Text("Versão: ${ytVersion ?: "carregando..."}", style = MaterialTheme.typography.bodyMedium)
+            // Diagnóstico de bateria: quanto o app trabalhou desde que abriu (o Python do yt-dlp não entra na conta).
+            Text("Desde que o app abriu: ${Streams.fetches.get()} buscas de link, %d min de processador".format(android.os.Process.getElapsedCpuTime() / 60_000),
+                style = MaterialTheme.typography.bodySmall, color = Hud.textMuted)
             Spacer(Modifier.height(8.dp))
             BlockButton("Atualizar yt-dlp", {
                 ytMsg = "Atualizando..."

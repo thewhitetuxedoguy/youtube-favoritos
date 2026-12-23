@@ -225,7 +225,8 @@ class PlaybackService : MediaSessionService() {
         var ticks = 0
         main.launch {
             while (true) {
-                kotlinx.coroutines.delay(1000)
+                // Parado e sem modo sono: olha a cada 5 s em vez de 1 s, para não acordar o celular à toa.
+                kotlinx.coroutines.delay(if (player.isPlaying || player.playWhenReady || SleepTimer.endAt != null) 1000 else 5000)
                 val now = System.currentTimeMillis()
                 if (player.isPlaying) {
                     if (lastTick > 0) pendingMs += (now - lastTick).coerceIn(0, 2000)
