@@ -22,6 +22,31 @@ import java.io.File
 object Downloads {
     const val FOLDER = "YouTube Favoritos"
 
+    /** O que o download está fazendo depois de baixar (converter, cortar, juntar), para a tela não ficar em "100%". */
+    val stage = androidx.compose.runtime.mutableStateMapOf<Long, String>()
+
+    /** Depois de tantas interrupções do Android, o download para com um aviso em vez de recomeçar sem fim. */
+    const val MAX_ATTEMPTS = 3
+
+    /** Encerra o yt-dlp deste download e o ffmpeg que ele tenha aberto. */
+    fun stopProcesses(id: Long) {
+        runCatching { YoutubeDL.getInstance().destroyProcessById("dl-$id") }
+        // O ffmpeg aberto pelo Python continua sozinho depois que o Python fecha: espera ele ficar órfão e encerra.
+        Thread { runCatching { Thread.sleep(1500); Procs.killOrphans() } }.apply { isDaemon = true; start() }
+    }
+
+    /** Texto do passo a partir da linha que o yt-dlp escreveu, ou null se a linha não muda o passo. */
+    fun stageOf(line: String?): String? {
+        val l = line?.trimStart() ?: return null
+        return when {
+            l.startsWith("[ExtractAudio]") -> "Convertendo para áudio compacto. Em vídeos longos isso leva vários minutos"
+            l.startsWith("[SponsorBlock]") || l.startsWith("[ModifyChapters]") -> "Cortando os trechos do SponsorBlock"
+            l.startsWith("[Merger]") || l.startsWith("[VideoConvertor]") || l.startsWith("[VideoRemuxer]") -> "Juntando vídeo e som"
+            l.startsWith("[download]") && "Destination" in l -> "Baixando"
+            else -> null
+        }
+    }
+
     suspend fun start(ctx: Context, video: Video, choice: Youtube.Choice) {
         val app = ctx.applicationContext as App
         val id = app.db.downloads().insert(Download(videoId = video.id, title = video.title, audioOnly = choice.audioOnly, format = choice.format, label = choice.label))
@@ -37,7 +62,7 @@ object Downloads {
         val app = ctx.applicationContext as App
         app.scope.launch {
             app.db.downloads().markCanceled(id)
-            runCatching { YoutubeDL.getInstance().destroyProcessById("dl-$id") }
+            stopProcesses(id)
             WorkManager.getInstance(ctx).cancelUniqueWork("dl-$id")
         }
     }
@@ -69,10 +94,10 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
     private val app = ctx.applicationContext as App
     private val dlId = p.inputData.getLong("id", -1)
 
-    private fun notif(title: String, pct: Int): ForegroundInfo {
+    private fun notif(title: String, pct: Int, what: String = "Baixando"): ForegroundInfo {
         val n = NotificationCompat.Builder(applicationContext, App.CH_DL)
-            .setSmallIcon(R.drawable.ic_notif).setContentTitle("Baixando").setContentText(title)
-            .setProgress(100, pct, pct <= 0).setOngoing(true).setSilent(true).build()
+            .setSmallIcon(R.drawable.ic_notif).setContentTitle(what.substringBefore('.')).setContentText(title)
+            .setProgress(100, pct.coerceAtLeast(0), pct <= 0).setOngoing(true).setSilent(true).build()
         return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(1000 + dlId.toInt(), n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else ForegroundInfo(1000 + dlId.toInt(), n)
     }
@@ -81,14 +106,24 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val d = app.db.downloads().get(dlId) ?: return@withContext Result.failure()
+        // O Android já interrompeu este download várias vezes (limite de tempo em segundo plano, economia de bateria):
+        // para aqui com um aviso, em vez de baixar e converter tudo de novo sem fim.
+        if (runAttemptCount >= Downloads.MAX_ATTEMPTS) {
+            File(applicationContext.cacheDir, "dl-$dlId").deleteRecursively()
+            app.db.downloads().update(d.copy(status = DStatus.FAILED,
+                error = "o Android interrompeu este download ${Downloads.MAX_ATTEMPTS} vezes. Tente de novo com o app aberto e o celular carregando."))
+            return@withContext Result.failure()
+        }
         runCatching { setForeground(notif(d.title, 0)) }
-        val tmp = File(applicationContext.cacheDir, "dl-$dlId").apply { deleteRecursively(); mkdirs() }
+        // Depois de uma interrupção, continua de onde parou: o yt-dlp aproveita o que já foi baixado.
+        val tmp = File(applicationContext.cacheDir, "dl-$dlId").apply { if (runAttemptCount == 0) deleteRecursively(); mkdirs() }
+        var keepTmp = false
         val cr = applicationContext.contentResolver
         var pending: Uri? = null
         // O Android parou este trabalho: encerra o yt-dlp na hora, para ele não rodar junto com a próxima tentativa.
         val guard = launch {
             try { awaitCancellation() }
-            finally { if (isStopped) runCatching { YoutubeDL.getInstance().destroyProcessById("dl-$dlId") } }
+            finally { if (isStopped) Downloads.stopProcesses(dlId) }
         }
         suspend fun canceled() = isStopped || app.db.downloads().status(dlId) == DStatus.CANCELED
         try {
@@ -111,12 +146,18 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
                 if (sb) addOption("--sponsorblock-remove", st.sbCats.sorted().joinToString(","))
             }
             var last = 0L
-            val progress: (Float, Long, String) -> Unit = { pct, _, _ ->
+            val progress: (Float, Long, String) -> Unit = { pct, _, line ->
+                Downloads.stageOf(line)?.let { s ->
+                    if (Downloads.stage[dlId] != s) {
+                        Downloads.stage[dlId] = s
+                        runCatching { NotificationManagerCompat.from(applicationContext).notify(1000 + dlId.toInt(), notif(d.title, if (s == "Baixando") 0 else -1, s).notification) }
+                    }
+                }
                 val now = System.currentTimeMillis()
                 if (now - last > 800) {
                     last = now
                     runBlocking { app.db.downloads().progress(dlId, pct / 100f) }
-                    runCatching { NotificationManagerCompat.from(applicationContext).notify(1000 + dlId.toInt(), notif(d.title, pct.toInt()).notification) }
+                    runCatching { NotificationManagerCompat.from(applicationContext).notify(1000 + dlId.toInt(), (Downloads.stage[dlId]?.takeIf { it != "Baixando" }?.let { notif(d.title, -1, it) } ?: notif(d.title, pct.toInt())).notification) }
                 }
             }
             val useSb = st.sbOn && st.sbCats.isNotEmpty()
@@ -167,7 +208,7 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
                 val dao = app.db.downloads()
                 if (dao.status(dlId) == DStatus.CANCELED) Unit // você cancelou
                 // O Android parou o trabalho: volta para a fila, e o WorkManager começa de novo quando puder.
-                else if (isStopped) dao.requeue(dlId)
+                else if (isStopped) { keepTmp = true; dao.requeue(dlId) }
                 else if (e is YoutubeDL.CanceledException || e is kotlinx.coroutines.CancellationException) dao.markCanceled(dlId)
                 // O yt-dlp desistiu antes de o Android avisar que a rede caiu: também volta para a fila.
                 else if (noNetwork()) { again = true; dao.requeue(dlId) }
@@ -175,7 +216,7 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
             }
             if (e is kotlinx.coroutines.CancellationException) throw e
             if (again) Result.retry() else Result.failure()
-        } finally { guard.cancel(); tmp.deleteRecursively() }
+        } finally { guard.cancel(); Downloads.stage.remove(dlId); if (!keepTmp) tmp.deleteRecursively() }
     }
 
     private fun noNetwork() = applicationContext.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork == null

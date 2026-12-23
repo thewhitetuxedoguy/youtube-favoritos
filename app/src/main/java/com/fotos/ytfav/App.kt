@@ -41,6 +41,8 @@ class App : Application(), SingletonImageLoader.Factory {
         Scheduler.scheduleYtUpdate(this)
         NewPipe.init(this)
         SelfUpdate.schedule(this)
+        // ffmpeg ou Python que ficaram rodando sozinhos de uma vez anterior: encerra.
+        scope.launch(Dispatchers.IO) { runCatching { Procs.killOrphans() } }
     }
 
     /**

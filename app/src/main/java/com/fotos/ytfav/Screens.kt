@@ -677,7 +677,7 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
                                 DStatus.DONE -> "%.1f MB".format(d.sizeBytes / 1_048_576.0)
                                 DStatus.FAILED -> "Falhou: ${d.error ?: ""}"
                                 DStatus.CANCELED -> "Cancelado"
-                                DStatus.RUNNING -> "Baixando ${(d.progress * 100).toInt()}%"
+                                DStatus.RUNNING -> Downloads.stage[d.id]?.takeIf { it != "Baixando" } ?: "Baixando ${(d.progress * 100).toInt()}%"
                                 else -> "Na fila"
                             }
                             Text("${d.label} · $st", style = MaterialTheme.typography.bodySmall, color = if (d.status == DStatus.FAILED) Hud.dangerText else Hud.textMuted, maxLines = 3)
