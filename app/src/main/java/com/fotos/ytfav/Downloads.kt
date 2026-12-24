@@ -25,6 +25,9 @@ object Downloads {
     /** O que o download está fazendo depois de baixar (converter, cortar, juntar), para a tela não ficar em "100%". */
     val stage = androidx.compose.runtime.mutableStateMapOf<Long, String>()
 
+    /** Tentativa de cada download que está rodando neste processo: uma nova só começa depois que a anterior acabou. */
+    val active = java.util.concurrent.ConcurrentHashMap<Long, kotlinx.coroutines.CompletableJob>()
+
     /** Depois de tantas interrupções do Android, o download para com um aviso em vez de recomeçar sem fim. */
     const val MAX_ATTEMPTS = 3
 
@@ -106,6 +109,11 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val d = app.db.downloads().get(dlId) ?: return@withContext Result.failure()
+        // Já terminou, falhou ou foi cancelado: não abre o yt-dlp de novo, nem se o Android pedir outra tentativa.
+        if (d.status == DStatus.DONE || d.status == DStatus.FAILED || d.status == DStatus.CANCELED) {
+            runCatching { NotificationManagerCompat.from(applicationContext).cancel(1000 + dlId.toInt()) }
+            return@withContext Result.failure()
+        }
         // O Android já interrompeu este download várias vezes (limite de tempo em segundo plano, economia de bateria):
         // para aqui com um aviso, em vez de baixar e converter tudo de novo sem fim.
         if (runAttemptCount >= Downloads.MAX_ATTEMPTS) {
@@ -114,6 +122,13 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
                 error = "o Android interrompeu este download ${Downloads.MAX_ATTEMPTS} vezes. Tente de novo com o app aberto e o celular carregando."))
             return@withContext Result.failure()
         }
+        // A tentativa anterior deste download ainda está fechando (o Android a interrompeu): encerra e espera ela sair.
+        Downloads.active[dlId]?.let { prev ->
+            Downloads.stopProcesses(dlId)
+            kotlinx.coroutines.withTimeoutOrNull(20_000) { prev.join() }
+        }
+        val me = kotlinx.coroutines.Job()
+        Downloads.active[dlId] = me
         runCatching { setForeground(notif(d.title, 0)) }
         // Depois de uma interrupção, continua de onde parou: o yt-dlp aproveita o que já foi baixado.
         val tmp = File(applicationContext.cacheDir, "dl-$dlId").apply { if (runAttemptCount == 0) deleteRecursively(); mkdirs() }
@@ -233,6 +248,7 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
             if (e is kotlinx.coroutines.CancellationException) throw e
             if (again) Result.retry() else Result.failure()
         } finally {
+            me.complete(); Downloads.active.remove(dlId, me)
             guard.cancel(); Downloads.stage.remove(dlId); if (!keepTmp) tmp.deleteRecursively()
             // A notificação de "Convertendo" é postada à parte: some junto com o download, terminando bem ou mal.
             runCatching { NotificationManagerCompat.from(applicationContext).cancel(1000 + dlId.toInt()) }
