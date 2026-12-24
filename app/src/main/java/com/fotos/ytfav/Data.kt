@@ -261,6 +261,8 @@ interface DownloadDao {
     @Update suspend fun update(d: Download)
     /** O progresso só vale para download ativo: nunca tira um cancelado ou concluído desse estado. */
     @Query("UPDATE downloads SET progress = :p, status = 1 WHERE id = :id AND status IN (0, 1)") suspend fun progress(id: Long, p: Float)
+    /** Passo depois de baixar (converter, cortar, juntar), guardado no campo de erro enquanto o download anda. */
+    @Query("UPDATE downloads SET error = :s WHERE id = :id AND status = 1") suspend fun setStage(id: Long, s: String?)
     /** Começa só se ainda estiver na fila. Devolve 0 se já foi cancelado. */
     @Query("UPDATE downloads SET status = 1, error = NULL WHERE id = :id AND status = 0") suspend fun markRunning(id: Long): Int
     @Query("UPDATE downloads SET status = 4, error = NULL WHERE id = :id AND status IN (0, 1)") suspend fun markCanceled(id: Long): Int

@@ -150,13 +150,16 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
                 Downloads.stageOf(line)?.let { s ->
                     if (Downloads.stage[dlId] != s) {
                         Downloads.stage[dlId] = s
+                        // Na lista: o passo vai para o banco, que é o que a tela observa.
+                        runBlocking { app.db.downloads().setStage(dlId, s.takeIf { it != "Baixando" }) }
                         runCatching { NotificationManagerCompat.from(applicationContext).notify(1000 + dlId.toInt(), notif(d.title, if (s == "Baixando") 0 else -1, s).notification) }
                     }
                 }
                 val now = System.currentTimeMillis()
                 if (now - last > 800) {
                     last = now
-                    runBlocking { app.db.downloads().progress(dlId, pct / 100f) }
+                    // Linhas que não são de progresso vêm com -1: não mexe na barra.
+                    if (pct >= 0) runBlocking { app.db.downloads().progress(dlId, (pct / 100f).coerceIn(0f, 1f)) }
                     runCatching { NotificationManagerCompat.from(applicationContext).notify(1000 + dlId.toInt(), (Downloads.stage[dlId]?.takeIf { it != "Baixando" }?.let { notif(d.title, -1, it) } ?: notif(d.title, pct.toInt())).notification) }
                 }
             }
@@ -170,15 +173,28 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
                 runBlocking { app.updateYtDlpAfterError() }
                 YoutubeDL.getInstance().execute(req(sb), "dl-$dlId", progress)
             }
+            // Arquivo pronto na pasta: sem pedaços pela metade nem temporários do yt-dlp e do ffmpeg.
+            val compact = d.format.startsWith(Youtube.COMPACT)
+            fun finished(): File? = tmp.listFiles()?.filter { f ->
+                f.isFile && f.length() > 0 && !f.name.endsWith(".part") && !f.name.endsWith(".ytdl") && !f.name.endsWith(".json") &&
+                    ".temp." !in f.name && ".orig." !in f.name && ".part-" !in f.name &&
+                    (!compact || f.extension == "opus") && (d.audioOnly || f.extension == "mp4")
+            }?.maxByOrNull { it.length() }
             try {
                 run(useSb)
             } catch (e: Exception) {
-                // Se só o corte do SponsorBlock falhar, baixa de novo sem cortar em vez de perder o download.
-                if (!useSb || !(e.message ?: "").contains("sponsor", ignoreCase = true)) throw e
-                tmp.listFiles()?.forEach { it.deleteRecursively() }
-                run(false)
+                val m = e.message ?: ""
+                // O corte do SponsorBlock falhou (por exemplo "durations mismatch" quando o download continua de uma
+                // interrupção): o arquivo já está baixado e convertido, então termina sem cortar em vez de falhar.
+                val cutFailed = m.contains("sponsor", true) || m.contains("Cannot cut", true) || m.contains("durations mismatch", true) || m.contains("ModifyChapters", true)
+                if (!cutFailed) throw e
+                if (finished() == null) {
+                    if (!useSb) throw e
+                    tmp.listFiles()?.forEach { it.deleteRecursively() }
+                    run(false)
+                }
             }
-            val file = tmp.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }?.maxByOrNull { it.length() }
+            val file = finished() ?: tmp.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }?.maxByOrNull { it.length() }
                 ?: throw Exception("o arquivo não apareceu")
             val ext = file.extension
             val name = d.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120) + (if (d.audioOnly) " (áudio)" else "") + ".$ext"
@@ -197,7 +213,7 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
             withContext(kotlinx.coroutines.NonCancellable) {
                 cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
                 pending = null
-                app.db.downloads().update(d.copy(status = DStatus.DONE, progress = 1f, uri = uri.toString(), sizeBytes = file.length()))
+                app.db.downloads().update(d.copy(status = DStatus.DONE, progress = 1f, uri = uri.toString(), sizeBytes = file.length(), error = null))
             }
             Result.success()
         } catch (e: Throwable) {
@@ -216,7 +232,13 @@ class DownloadWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
             }
             if (e is kotlinx.coroutines.CancellationException) throw e
             if (again) Result.retry() else Result.failure()
-        } finally { guard.cancel(); Downloads.stage.remove(dlId); if (!keepTmp) tmp.deleteRecursively() }
+        } finally {
+            guard.cancel(); Downloads.stage.remove(dlId); if (!keepTmp) tmp.deleteRecursively()
+            // A notificação de "Convertendo" é postada à parte: some junto com o download, terminando bem ou mal.
+            runCatching { NotificationManagerCompat.from(applicationContext).cancel(1000 + dlId.toInt()) }
+            // Se o yt-dlp parou no meio da conversão, o ffmpeg que ele abriu não continua sozinho.
+            Downloads.stopProcesses(dlId)
+        }
     }
 
     private fun noNetwork() = applicationContext.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork == null

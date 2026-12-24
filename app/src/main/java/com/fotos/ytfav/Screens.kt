@@ -677,7 +677,7 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
                                 DStatus.DONE -> "%.1f MB".format(d.sizeBytes / 1_048_576.0)
                                 DStatus.FAILED -> "Falhou: ${d.error ?: ""}"
                                 DStatus.CANCELED -> "Cancelado"
-                                DStatus.RUNNING -> Downloads.stage[d.id]?.takeIf { it != "Baixando" } ?: "Baixando ${(d.progress * 100).toInt()}%"
+                                DStatus.RUNNING -> d.error ?: "Baixando ${(d.progress.coerceIn(0f, 1f) * 100).toInt()}%"
                                 else -> "Na fila"
                             }
                             Text("${d.label} · $st", style = MaterialTheme.typography.bodySmall, color = if (d.status == DStatus.FAILED) Hud.dangerText else Hud.textMuted, maxLines = 3)
@@ -685,7 +685,9 @@ fun DownloadsScreen(nav: NavHostController, embedded: Boolean = false) {
                     }
                     if (d.status == DStatus.RUNNING || d.status == DStatus.QUEUED) {
                         Spacer(Modifier.height(6.dp))
-                        LinearProgressIndicator({ d.progress }, Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)), color = Hud.successFill, trackColor = Hud.primaryLight)
+                        // Convertendo, cortando ou juntando: o ffmpeg não informa o andamento, então a barra só anda.
+                        if (d.status == DStatus.RUNNING && d.error != null) LinearProgressIndicator(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)), color = Hud.successFill, trackColor = Hud.primaryLight)
+                        else LinearProgressIndicator({ d.progress.coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)), color = Hud.successFill, trackColor = Hud.primaryLight)
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
