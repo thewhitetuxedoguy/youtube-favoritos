@@ -33,6 +33,15 @@ class QuickLinksTest {
         now = 5; assertNull("relógio atrasado", q.Search().answer(www + "visitor_id"))
     }
 
+    @Test fun renovaAntesDeVencer() {
+        assertEquals(0, q.visitorLeft())
+        q.Search().keep(www + "visitor_id", 200, visitor); assertEquals(QuickLinks.VISITOR_MS, q.visitorLeft())
+        now += QuickLinks.VISITOR_MS - 5; assertEquals(5, q.visitorLeft())
+        assertNull("pede outra mesmo com a guardada valendo", q.Search(renew = true).answer(www + "visitor_id"))
+        now += 5; assertEquals(0, q.visitorLeft())
+        now = 5; assertEquals("relógio atrasado", 0, q.visitorLeft())
+    }
+
     @Test fun naoGuardaRespostaRuim() {
         val s = q.Search()
         s.keep(www + "visitor_id", 403, visitor); s.keep(www + "visitor_id", 200, "{}"); s.keep(www + "visitor_id", 200, null)

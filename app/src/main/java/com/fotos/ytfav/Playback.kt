@@ -70,6 +70,13 @@ object LinkPolicy : DefaultLoadErrorHandlingPolicy() {
 
 @UnstableApi
 class YtSourceFactory(ctx: Context) : MediaSource.Factory {
+    private companion object {
+        /**
+         * Com vídeo e som separados, o player carrega um de cada vez e só troca a cada tanto de bytes. No padrão (1 MB), o
+         * som podia esperar 1 MB de imagem baixar para o vídeo começar: 1,6 s a mais numa internet de 5 Mbps.
+         */
+        const val TURN = 32 * 1024
+    }
     private val def = DefaultMediaSourceFactory(ctx)
     override fun setDrmSessionManagerProvider(p: DrmSessionManagerProvider) = apply { def.setDrmSessionManagerProvider(p) }
     override fun setLoadErrorHandlingPolicy(p: LoadErrorHandlingPolicy) = apply { def.setLoadErrorHandlingPolicy(p) }
@@ -83,7 +90,7 @@ class YtSourceFactory(ctx: Context) : MediaSource.Factory {
         Links.register(item.mediaId, r.videoUrl, r.audioUrl, r.bgAudio)
         val pf = (if (Streams.chunkingFor(item.mediaId)) ProgressiveMediaSource.Factory { ChunkedDataSource(http.createDataSource()) }
             else ProgressiveMediaSource.Factory(androidx.media3.datasource.ResolvingDataSource.Factory(http) { it.withUri(Links.resolve(it.uri)) }))
-            .setLoadErrorHandlingPolicy(LinkPolicy)
+            .setLoadErrorHandlingPolicy(LinkPolicy).setContinueLoadingCheckIntervalBytes(TURN)
         // Tela apagada: um vídeo de arquivo único toca pelo arquivo só de som, sem baixar a imagem.
         if (r.videoUrl != null && r.audioUrl == null && r.bgAudio != null && BgVideo.useAudioFor(item.mediaId)) {
             val ha = DefaultHttpDataSource.Factory().setDefaultRequestProperties(r.bgHeaders.ifEmpty { r.headers }).setAllowCrossProtocolRedirects(true)
@@ -316,7 +323,7 @@ class PlaybackService : MediaSessionService() {
 @UnstableApi
 object BgVideo {
     private val h = android.os.Handler(android.os.Looper.getMainLooper())
-    @Volatile private var hidden = false
+    @Volatile var hidden = false; private set
     /** Vídeos de arquivo único tocando pelo arquivo só de som. */
     private val audioOnly = java.util.Collections.synchronizedSet(HashSet<String>())
     private val hide = Runnable { videoOff() }

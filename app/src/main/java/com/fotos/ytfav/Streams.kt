@@ -256,7 +256,7 @@ object Streams {
                 npIds += id; lastSource = "NewPipe"
                 if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
                 cache[id] = st; trimMemory(id); saveLater(id)
-                if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
+                saveTitle(id, st.title)
                 return st
             }
         }
@@ -288,9 +288,13 @@ object Streams {
         lastSource = "yt-dlp"
         if (pid == null) lastFetchMs = System.currentTimeMillis() - t0
         cache[id] = st; trimMemory(id); saveLater(id)
-        // Guarda o título na língua original (a lista do YouTube pode vir traduzida).
-        if (st.title.isNotBlank()) runCatching { App.app.db.videos().setTitle(id, st.title) }
+        saveTitle(id, st.title)
         return st
+    }
+
+    /** Guarda o título na língua original (a lista do YouTube pode vir traduzida), sem o vídeo esperar pelo banco. */
+    private fun saveTitle(id: String, title: String) {
+        if (title.isNotBlank()) App.app.scope.launch { runCatching { App.app.db.videos().setTitle(id, title) } }
     }
 
     private enum class Level { FAST, MAIN, ALT, LIVE }
@@ -497,12 +501,21 @@ class ChunkedDataSource(private val up: HttpDataSource) : DataSource {
     private var end = C.LENGTH_UNSET.toLong()   // fim absoluto (exclusivo), se conhecido
     private var chunkEnd = 0L
     private var opened = false
+    /** Começo do arquivo já na memória (ou chegando); null quando a leitura já é pela rede. */
+    private var head: Head? = null
+    /** Começo que o player acabou de largar para ir a outro ponto. */
+    private var last: Head? = null
 
     override fun addTransferListener(l: TransferListener) = up.addTransferListener(l)
 
     override fun open(dataSpec: DataSpec): Long {
         spec = dataSpec; pos = dataSpec.position
         end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) pos + dataSpec.length else C.LENGTH_UNSET.toLong()
+        head = Heads.of(dataSpec.uri.toString())?.takeIf { it.covers(pos) }
+        head?.let { h ->
+            if (end == C.LENGTH_UNSET.toLong() && h.total > 0) end = h.total
+            return if (end == C.LENGTH_UNSET.toLong()) C.LENGTH_UNSET.toLong() else end - pos
+        }
         if (!openChunk()) return 0
         val total = totalFromHeaders()
         if (end == C.LENGTH_UNSET.toLong() && total > 0) end = total
@@ -513,6 +526,7 @@ class ChunkedDataSource(private val up: HttpDataSource) : DataSource {
         var len = chunk
         if (end != C.LENGTH_UNSET.toLong()) len = minOf(len, end - pos)
         if (len <= 0) return false
+        last?.settle(); last = null
         // Cada pedaço usa o link mais novo deste formato (o antigo pode ter vencido no meio do vídeo).
         val s = spec.subrange(pos - spec.position, len).let { it.withUri(Links.resolve(it.uri)) }
         val got = try { up.open(s) } catch (e: HttpDataSource.InvalidResponseCodeException) {
@@ -530,7 +544,16 @@ class ChunkedDataSource(private val up: HttpDataSource) : DataSource {
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (!opened || (end != C.LENGTH_UNSET.toLong() && pos >= end)) return C.RESULT_END_OF_INPUT
+        if (length == 0) return 0
+        if (end != C.LENGTH_UNSET.toLong() && pos >= end) return C.RESULT_END_OF_INPUT
+        head?.let { h ->
+            val n = h.read(pos, buffer, offset, length)
+            if (n > 0) { pos += n; return n }
+            // O que estava na memória acabou: o resto vem pela rede.
+            head = null
+            if (!openChunk()) return C.RESULT_END_OF_INPUT
+        }
+        if (!opened) return C.RESULT_END_OF_INPUT
         var n = up.read(buffer, offset, length)
         if (n == C.RESULT_END_OF_INPUT) {
             if (pos < chunkEnd) return C.RESULT_END_OF_INPUT // o servidor terminou antes: é o fim do arquivo
@@ -543,7 +566,7 @@ class ChunkedDataSource(private val up: HttpDataSource) : DataSource {
         return n
     }
 
-    override fun getUri(): Uri? = up.uri
-    override fun getResponseHeaders(): Map<String, List<String>> = up.responseHeaders
-    override fun close() { if (opened) { opened = false; up.close() } }
+    override fun getUri(): Uri? = if (head != null) spec.uri else up.uri
+    override fun getResponseHeaders(): Map<String, List<String>> = head?.headers ?: up.responseHeaders
+    override fun close() { head?.let { it.leave(); last = it }; head = null; if (opened) { opened = false; up.close() } }
 }

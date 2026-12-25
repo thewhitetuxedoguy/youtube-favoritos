@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.ExperimentalTextApi
@@ -221,8 +222,11 @@ fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, mod
 /** Ícone em pixel art (desenhos próprios do app), sem suavização. */
 @Composable
 fun PixelIcon(@DrawableRes res: Int, size: Dp = 28.dp, modifier: Modifier = Modifier) {
-    Image(ImageBitmap.imageResource(res), null, modifier.size(size), filterQuality = FilterQuality.None)
+    val r = LocalContext.current.resources
+    Image(remember(res) { icons.getOrPut(res) { ImageBitmap.imageResource(r, res) } }, null, modifier.size(size), filterQuality = FilterQuality.None)
 }
+/** Cada desenho é aberto uma vez só, e não a cada tela ou linha de lista em que aparece. */
+private val icons = HashMap<Int, ImageBitmap>()
 
 @Composable
 fun ScreenHeader(title: String, subtitle: String? = null, right: @Composable RowScope.() -> Unit = {}) {

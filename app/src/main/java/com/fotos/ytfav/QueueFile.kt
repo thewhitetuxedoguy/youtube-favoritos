@@ -51,7 +51,7 @@ object QueueFile {
     /** A fila guardada, com o ponto de cada vídeo como está agora no banco. */
     suspend fun load(): SavedQueue? {
         val q = read() ?: return null
-        val dao = App.app.db.videos()
-        return q.copy(items = q.items.map { (v, ch) -> (dao.get(v.id) ?: v) to ch })
+        val now = q.items.map { it.first.id }.distinct().chunked(500).flatMap { App.app.db.videos().getMany(it) }.associateBy { it.id }
+        return q.copy(items = q.items.map { (v, ch) -> (now[v.id] ?: v) to ch })
     }
 }

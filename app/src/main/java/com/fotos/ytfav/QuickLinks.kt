@@ -28,8 +28,17 @@ class QuickLinks(private val store: Store, private val now: () -> Long = System:
     /** Depois de duas falhas seguidas (mudou algo no YouTube ou no extrator), fica desligada até o app ser aberto de novo. */
     val on get() = misses < 2
 
-    /** A busca curta de um vídeo. Duas podem correr ao mesmo tempo, cada uma com a sua. */
-    inner class Search {
+    /** Por quanto tempo a identificação de visitante guardada ainda vale (0 = não há ou já venceu). */
+    fun visitorLeft(): Long {
+        val age = now() - (store.get(VISITOR)?.first ?: return 0)
+        return if (age in 0 until VISITOR_MS) VISITOR_MS - age else 0
+    }
+
+    /**
+     * A busca curta de um vídeo. Duas podem correr ao mesmo tempo, cada uma com a sua.
+     * [renew]: pede uma identificação de visitante nova, mesmo que a guardada ainda valha.
+     */
+    inner class Search(private val renew: Boolean = false) {
         /** Usou uma identificação guardada de uma busca anterior? */
         var reused = false; private set
         private var asked = false
@@ -41,6 +50,7 @@ class QuickLinks(private val store: Store, private val now: () -> Long = System:
             if (u.host == WWW && u.path == "/youtubei/v1/next") return EMPTY
             if (u.host == WWW && u.path == "/youtubei/v1/player") throw Skipped("dados da página")
             val k = kept(u) ?: return null
+            if (renew && k == VISITOR) return null
             val (at, body) = store.get(k) ?: return null
             if (now() - at !in 0 until (if (k == VISITOR) VISITOR_MS else SITE_MS)) return null
             if (k == VISITOR && !asked) reused = true

@@ -407,6 +407,16 @@ fun VideoScreen(nav: NavHostController, id: String, fromPlaylist: Boolean = fals
     var info by remember { mutableStateOf<String?>(null) }
     val prefsNow by remember { app.prefs.flow }.collectAsStateWithLifecycle(initialValue = null)
     var npMissing by remember { mutableStateOf(false) }
+    // Ao abrir, busca o vídeo em segundo plano: guarda o título original, descobre se é só para membros
+    // e deixa o Assistir pronto. Se você tocar Assistir antes de terminar, ele espera essa mesma busca.
+    // Vem antes do desenho da tela, para não esperar por ele.
+    val here = remember(id) { java.util.concurrent.atomic.AtomicBoolean(true) }
+    LaunchedEffect(id) {
+        if (app.db.videos().get(id)?.membersOnly == true) return@LaunchedEffect
+        // Saiu da tela antes de o link chegar, ou o vídeo abre no NewPipe: não gasta internet com o começo dele.
+        app.scope.launch { runCatching { PlayerHolder.prepare(id) { here.get() && app.prefs.get().player != "newpipe" } } }
+    }
+    DisposableEffect(id) { onDispose { here.set(false) } }
     val r = row ?: return
     val v = r.v
     val useNewPipe = prefsNow?.player == "newpipe"
@@ -417,7 +427,7 @@ fun VideoScreen(nav: NavHostController, id: String, fromPlaylist: Boolean = fals
             if (!NewPipe.open(ctx, v.id, if (fromStart) 0 else (v.positionMs / 1000).toInt())) npMissing = true
             return
         }
-        PlayerHolder.open(v, r.channelName, audio, fromStart)
+        if (fromStart || !PlayerHolder.keepPlaying(v.id, audio)) PlayerHolder.open(v, r.channelName, audio, fromStart)
         nav.navigate("player")
     }
     fun pick(audio: Boolean) {
@@ -432,13 +442,6 @@ fun VideoScreen(nav: NavHostController, id: String, fromPlaylist: Boolean = fals
         }
     }
 
-    // Ao abrir, busca o vídeo em segundo plano: guarda o título original, descobre se é só para membros
-    // e deixa o Assistir pronto. Se você tocar Assistir antes de terminar, ele espera essa mesma busca.
-    LaunchedEffect(id) {
-        if (v.membersOnly) return@LaunchedEffect
-        val h = Streams.HEIGHT
-        if (Streams.cached(app, id, h) == null && !Streams.backgroundPaused()) app.scope.launch { runCatching { Streams.get(app, id, h, pid = "vs-$id") } }
-    }
     // Saiu sem tocar este vídeo: para a busca antecipada, para ela não disputar com o próximo que você abrir.
     DisposableEffect(id) { onDispose { if (PlayerHolder.currentId() != id && PlayerHolder.queue.none { it.first.id == id }) Streams.kill("vs-$id") } }
     var dlChoice by remember { mutableStateOf(false) }

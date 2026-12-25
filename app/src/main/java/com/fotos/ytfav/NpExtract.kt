@@ -3,6 +3,7 @@ package com.fotos.ytfav
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
@@ -14,6 +15,7 @@ import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.services.youtube.InnertubeClientRequestInfo
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
@@ -48,7 +50,7 @@ object NpExtract {
         val t0 = System.currentTimeMillis()
         val info = info(id) { ensureActive() }
 
-        Regex("/channel/(UC[\\w-]{22})").find(info.uploaderUrl ?: "")?.groupValues?.get(1)?.let { ch -> runCatching { App.app.db.videos().fillChannel(id, ch) } }
+        Regex("/channel/(UC[\\w-]{22})").find(info.uploaderUrl ?: "")?.groupValues?.get(1)?.let { ch -> later { fillChannel(id, ch) } }
 
         // Live em andamento: só a lista HLS serve; os formatos separados não tocam até ela acabar.
         if (info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM) {
@@ -97,13 +99,37 @@ object NpExtract {
         val exp = urls.mapNotNull { Regex("[?&]expire=(\\d+)").find(it)?.groupValues?.get(1)?.toLongOrNull()?.times(1000) }.minOrNull()
             ?: (System.currentTimeMillis() + 4 * 3600_000L)
         val dur = info.duration.toInt()
-        if (dur > 0) runCatching { App.app.db.videos().setDuration(id, dur) }
+        if (dur > 0) later { setDuration(id, dur) }
         val thumb = info.thumbnails.maxByOrNull { it.width }?.url
         Log.i(TAG, "$id em ${System.currentTimeMillis() - t0} ms: ${vids.size} vídeos, ${auds.size} áudios")
         val pUrl = progressive?.content
         Streams.Stream(id, info.name ?: "", dur, thumb, emptyMap(),
             bestV?.url, bestA?.url, pUrl, progressive?.height ?: 0, height, exp,
             bestV?.headers ?: emptyMap(), bestA?.headers ?: emptyMap(), pUrl?.let { headersFor(it) } ?: emptyMap(), all)
+    }
+
+    /** Grava no banco sem o vídeo esperar (nos testes não existe o app). */
+    private fun later(save: suspend VideoDao.() -> Unit) {
+        runCatching { App.app.scope.launch { runCatching { App.app.db.videos().save() } } }
+    }
+
+    /**
+     * Ao abrir o app: se a identificação de visitante venceu ou está para vencer, pede outra agora. Antes, quem esperava
+     * por ela era o primeiro vídeo tocado depois de 1 h (e, uma vez por dia, também pela versão do site).
+     */
+    suspend fun warm() = withContext(Dispatchers.IO) {
+        if (!quick.on || Streams.backgroundPaused()) return@withContext
+        init()
+        val renew = quick.visitorLeft() < 20 * 60_000L
+        inQuick.set(quick.Search(renew))
+        try {
+            if (renew) YoutubeParsingHelper.getVisitorDataFromInnertube(InnertubeClientRequestInfo.ofVisionOsClient(), LOC, ContentCountry("BR"),
+                mapOf("User-Agent" to listOf(YoutubeParsingHelper.getVisionOsUserAgent(LOC)), "X-Goog-Api-Format-Version" to listOf("2")),
+                YoutubeParsingHelper.YOUTUBEI_V1_URL, null, false)
+            YoutubeParsingHelper.getClientVersion()
+        } finally { inQuick.remove() }
+        // Deixa aberta a conexão com quem dá os links: o primeiro vídeo não espera por ela.
+        Http.get("https://youtubei.googleapis.com/generate_204")
     }
 
     /** Atalhos da busca curta. O que ela guarda fica no celular, então vale também para o primeiro vídeo depois de abrir o app. */

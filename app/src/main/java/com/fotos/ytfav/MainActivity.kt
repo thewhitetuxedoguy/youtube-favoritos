@@ -6,6 +6,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.selection.selectable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import android.Manifest
 import android.content.ComponentName
@@ -19,6 +21,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import kotlinx.coroutines.flow.map
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.verticalScroll
@@ -30,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,6 +56,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import coil3.compose.AsyncImage
 import com.fotos.ytfav.ui.*
 import com.google.common.util.concurrent.MoreExecutors
 
@@ -66,7 +73,10 @@ object PlayerHolder {
     /** Etapa mostrada no player enquanto o vídeo prepara; null quando já está tocando. */
     var stage by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
-    /** "fast" (arquivo único, abre rápido), "hd" (reserva do automático, vídeo e som separados), "pick" (escolhida no seletor) ou "audio". */
+    /** Miniatura do vídeo que está abrindo, no lugar da tela preta; null depois da primeira imagem. */
+    var poster by mutableStateOf<String?>(null)
+        private set
+    /** "fast" (arquivo único, abre rápido), "hd" (automático com vídeo e som separados), "pick" (escolhida no seletor) ou "audio". */
     var mode by mutableStateOf("hd")
     /** Formato escolhido no seletor: id do vídeo (modo pick) ou do áudio (modo audio). */
     var pickId by mutableStateOf<String?>(null)
@@ -77,6 +87,10 @@ object PlayerHolder {
     var loadingFormats by mutableStateOf(false)
     /** Tempo que o link levou para chegar neste vídeo (null = já estava guardado). */
     var linkMs by mutableStateOf<Long?>(null)
+    /** Do toque até o vídeo começar, para conferir no celular (null se ele começou com o app fora da tela). */
+    var openMs by mutableStateOf<Long?>(null)
+        private set
+    private var openedAt = 0L
     /** Quando o link deste vídeo chegou do yt-dlp (0 = veio do cache). */
     private var linkAt = 0L
     var stream by mutableStateOf<Streams.Stream?>(null)
@@ -228,6 +242,62 @@ object PlayerHolder {
         open(v, ch, audioOnly, fromStart = true, keepQueue = true)
     }
 
+    /** O jeito de tocar e, se há uma qualidade escolhida para esta rede, o formato dela. */
+    private fun choose(s: Streams.Stream, audio: Boolean): Pair<String, String?> {
+        if (audio) return "audio" to null
+        val saved = Streams.savedQuality().toIntOrNull()
+        val want = if (saved != null) Streams.videoOptions(s).filter { it.res <= saved }.maxWithOrNull(compareBy<Streams.Fmt> { it.res }.thenBy { it.fps }) else null
+        return if (want != null && Streams.bestAudio(s) != null) "pick" to want.id else autoMode(s) to null
+    }
+    private fun autoMode(s: Streams.Stream) = if (s.fast != null && Streams.fastFor(s.videoId)) "fast" else "hd"
+
+    /** Os arquivos que tocam [s] desse jeito e o formato do automático (modo hd). [except]: qualidade que já não abriu. */
+    private fun files(s: Streams.Stream, mode: String, pick: String?, except: String?): Pair<Youtube.Resolved, Streams.Fmt?> {
+        val pv = pick?.let { id -> s.fmts.firstOrNull { it.id == id } }
+        val hdAudio = Streams.bestAudio(s)?.url ?: s.audio
+        val hd = if (mode == "hd" && hdAudio != null) Streams.autoVideo(s, except) else null
+        return when {
+            mode == "pick" && pv != null -> Youtube.Resolved(s.title, pv.url, Streams.bestAudio(s)?.url, pv.headers.ifEmpty { s.headers }, s.duration, s.thumb)
+            mode == "audio" && pv != null && pv.audio -> Youtube.Resolved(s.title, null, pv.url, pv.headers.ifEmpty { s.headers }, s.duration, s.thumb)
+            mode == "audio" -> if (s.audio != null) Youtube.Resolved(s.title, null, s.audio, s.ah.ifEmpty { s.headers }, s.duration, s.thumb)
+                       else Youtube.Resolved(s.title, null, s.fast, s.fh.ifEmpty { s.headers }, s.duration, s.thumb)
+            mode == "fast" -> Youtube.Resolved(s.title, s.fast, null, s.fh.ifEmpty { s.headers }, s.duration, s.thumb,
+                bgAudio = s.audio, bgHeaders = s.ah.ifEmpty { s.headers })
+            hd != null -> Youtube.Resolved(s.title, hd.url, hdAudio, hd.headers.ifEmpty { s.headers }, s.duration, s.thumb)
+            // Último recurso: sem a lista de formatos, toca o que o yt-dlp escolheu.
+            else -> if (s.video != null && s.audio != null) Youtube.Resolved(s.title, s.video, s.audio, s.vh.ifEmpty { s.headers }, s.duration, s.thumb)
+                    else Youtube.Resolved(s.title, s.video ?: s.fast, null, s.vh.ifEmpty { s.headers }, s.duration, s.thumb)
+        } to hd
+    }
+
+    /** O link chegou antes do toque: baixa o começo do que vai tocar. */
+    private fun warm(s: Streams.Stream, audio: Boolean, resume: Boolean) {
+        if (s.hls != null) return
+        val (m, pick) = choose(s, audio)
+        Heads.fetch(s.videoId, files(s, m, pick, null).first, resume, ahead = true)
+    }
+
+    /** Tela do vídeo aberta: deixa o Assistir pronto, com o link e, se [heads] ainda quiser quando ele chegar, o começo do vídeo. */
+    suspend fun prepare(id: String, heads: suspend () -> Boolean) {
+        val app = App.app
+        val s = Streams.cached(app, id, Streams.HEIGHT)
+            ?: if (Streams.backgroundPaused()) return else Streams.get(app, id, Streams.HEIGHT, pid = "vs-$id")
+        if (!heads()) return
+        val resume = (app.db.videos().get(id)?.positionMs ?: 0) > 0
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { if (!playingNow(id)) warm(s, audio = false, resume = resume) }
+    }
+
+    /**
+     * Este vídeo já está aberto no player: segue de onde está, sem buscar nem carregar de novo. Como num vídeo avulso,
+     * a fila some. Devolve false se for preciso abrir.
+     */
+    fun keepPlaying(id: String, audio: Boolean): Boolean {
+        if (parked || error != null || audioOnly != audio || currentId() != id || !playingNow(id)) return false
+        queueToken++; cancelNext(""); queue = emptyList(); queueIndex = -1; queueName = null
+        player()?.play()
+        return true
+    }
+
     /** Abre um vídeo: usa o link guardado se houver, senão chama o yt-dlp mostrando cada etapa. */
     fun open(v: Video, channel: String?, audio: Boolean, fromStart: Boolean = false, fresh: Boolean = false, startAt: Long? = null, keepQueue: Boolean = false) {
         // Vídeo avulso: a fila antiga some, e o que ainda chegar dela em segundo plano é ignorado.
@@ -238,7 +308,8 @@ object PlayerHolder {
         if (!fresh) { retried = false; netTries = 0 }
         Streams.stopPrefetch(v.id)
         cancelNext(v.id)
-        job?.cancel(); error = null; title = v.title; audioOnly = audio
+        job?.cancel(); error = null; title = v.title; audioOnly = audio; poster = v.thumbnail
+        openedAt = System.currentTimeMillis(); openMs = null
         // Some com as qualidades do vídeo anterior: senão "Trocar" tocaria o link dele.
         if (stream?.videoId != v.id) { stream = null; pickId = null }
         player()?.let { it.stop(); it.clearMediaItems() }
@@ -248,7 +319,6 @@ object PlayerHolder {
         job = scope.launch {
             try {
                 val app = App.app
-                val st = app.prefs.get()
                 if (fresh) Streams.invalidate(v.id)
                 linkMs = null; linkAt = 0L
                 val s = Streams.cached(app, v.id, Streams.HEIGHT) ?: run {
@@ -274,16 +344,11 @@ object PlayerHolder {
                     finally { watchdog?.cancel() }
                 }
                 stream = s
-                pickId = null
-                val saved = Streams.savedQuality().toIntOrNull()
-                val want = if (!audio && saved != null) Streams.videoOptions(s).filter { it.res <= saved }.maxWithOrNull(compareBy<Streams.Fmt> { it.res }.thenBy { it.fps }) else null
-                mode = when {
-                    audio -> "audio"
-                    want != null && Streams.bestAudio(s) != null -> { pickId = want.id; "pick" }
-                    s.fast != null && Streams.fastFor(v.id) -> "fast"
-                    else -> "hd"
-                }
+                val (m, pick) = choose(s, audio)
+                mode = m; pickId = pick
                 stage = "Carregando..."
+                // O app acabou de abrir e o player ainda está conectando: espera por ele em vez de dar erro.
+                if (player() == null) kotlinx.coroutines.withTimeoutOrNull(5_000) { snapshotFlow { controller }.first { it != null } }
                 start(v, channel, s, startAt ?: if (fromStart) 0L else v.positionMs)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e
             } catch (e: Throwable) { if (!timedOut && gen == openGen && !playingNow(v.id)) {
@@ -307,37 +372,27 @@ object PlayerHolder {
             (c.isPlaying || c.playbackState == Player.STATE_READY || c.playbackState == Player.STATE_BUFFERING)
     }
 
-    /** Chamado quando o player começa a tocar: some com aviso de busca e erro que tenham ficado para trás. */
-    fun onStartedPlaying() {
+    /**
+     * Chamado quando o player começa a tocar: some com aviso de busca e erro que tenham ficado para trás.
+     * [seen]: false se ele começou antes, com o app fora da tela.
+     */
+    fun onStartedPlaying(seen: Boolean = true) {
         val c = player() ?: return
         if (c.currentMediaItem?.mediaId?.startsWith("file:") == false && c.currentMediaItem?.mediaId != last?.first?.id) return
         watchdog?.cancel()
-        error = null; stage = null
+        error = null; stage = null; poster = null
+        if (openedAt > 0 && seen) openMs = System.currentTimeMillis() - openedAt
+        openedAt = 0
     }
 
     private fun start(v: Video, channel: String?, s: Streams.Stream, pos: Long, play: Boolean = true) {
         val c = player() ?: run { stage = null; error = "O player ainda não está pronto. Toque em Tentar de novo."; return }
         if (s.hls != null) { startLive(c, v, channel, s, play); return }
         limitVideo(c, null)
-        val pv = pickId?.let { id -> s.fmts.firstOrNull { it.id == id } }
-        val hdAudio = Streams.bestAudio(s)?.url ?: s.audio
-        val hd = if (mode == "hd" && hdAudio != null) Streams.autoVideo(s, except = badPick) else null
+        val (r, hd) = files(s, mode, pickId, badPick)
         autoFmt = hd
-        val r = when {
-            mode == "pick" && pv != null -> {
-                val a = Streams.bestAudio(s)
-                Youtube.Resolved(s.title, pv.url, a?.url, pv.headers.ifEmpty { s.headers }, s.duration, s.thumb)
-            }
-            mode == "audio" && pv != null && pv.audio -> Youtube.Resolved(s.title, null, pv.url, pv.headers.ifEmpty { s.headers }, s.duration, s.thumb)
-            mode == "audio" -> if (s.audio != null) Youtube.Resolved(s.title, null, s.audio, s.ah.ifEmpty { s.headers }, s.duration, s.thumb)
-                       else Youtube.Resolved(s.title, null, s.fast, s.fh.ifEmpty { s.headers }, s.duration, s.thumb)
-            mode == "fast" -> Youtube.Resolved(s.title, s.fast, null, s.fh.ifEmpty { s.headers }, s.duration, s.thumb,
-                bgAudio = s.audio, bgHeaders = s.ah.ifEmpty { s.headers })
-            hd != null -> Youtube.Resolved(s.title, hd.url, hdAudio, hd.headers.ifEmpty { s.headers }, s.duration, s.thumb)
-            // Último recurso: sem a lista de formatos, toca o que o yt-dlp escolheu.
-            else -> if (s.video != null && s.audio != null) Youtube.Resolved(s.title, s.video, s.audio, s.vh.ifEmpty { s.headers }, s.duration, s.thumb)
-                    else Youtube.Resolved(s.title, s.video ?: s.fast, null, s.vh.ifEmpty { s.headers }, s.duration, s.thumb)
-        }
+        // O pedido sai já, enquanto o player se prepara; se a tela do vídeo pediu antes, é o mesmo.
+        Heads.fetch(v.id, r, resume = pos > 0, ahead = false)
         Resolved.map[v.id] = r
         Links.reset(v.id)
         c.setMediaItem(itemFor(v, channel), pos); c.prepare(); c.playWhenReady = play
@@ -399,9 +454,13 @@ object PlayerHolder {
             kotlinx.coroutines.delay(8_000)
             val app = App.app
             val h = Streams.HEIGHT
-            if (Streams.cached(app, n.id, h) != null || Streams.backgroundPaused()) return@launch
-            nextId = n.id
-            try { runCatching { Streams.get(app, n.id, h, pid = "nx-${n.id}") } } finally { if (nextId == n.id) nextId = null }
+            var s = Streams.cached(app, n.id, h)
+            if (s == null && !Streams.backgroundPaused()) {
+                nextId = n.id
+                try { s = runCatching { Streams.get(app, n.id, h, pid = "nx-${n.id}") }.getOrNull() } finally { if (nextId == n.id) nextId = null }
+            }
+            ensureActive()
+            s?.let { warm(it, audioOnly, resume = false) }
         }
     }
 
@@ -426,7 +485,7 @@ object PlayerHolder {
         when {
             choice == "auto" -> {
                 pickId = null; audioOnly = false
-                mode = if (s.fast != null && Streams.fastFor(v.id)) "fast" else "hd"
+                mode = autoMode(s)
                 Streams.saveQuality("auto")
             }
             choice.startsWith("v:") -> {
@@ -489,7 +548,7 @@ object PlayerHolder {
         player()?.let { it.stop(); it.clearMediaItems() }
         queueToken++; queue = emptyList(); queueIndex = -1; queueName = null
         last = null; file = null; fileGone = null; stream = null; pickId = null
-        stage = null; error = null; title = null; parked = false
+        stage = null; error = null; title = null; parked = false; poster = null
         SleepTimer.cancel()
     }
 
@@ -586,7 +645,7 @@ object PlayerHolder {
         val item = MediaItem.Builder().setMediaId("file:${d.id}")
             .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(d.uri)).build())
             .setMediaMetadata(MediaMetadata.Builder().setTitle(d.title).build()).build()
-        job?.cancel(); stage = null; error = null; last = null; stream = null; queueToken++; queue = emptyList(); queueIndex = -1; queueName = null
+        job?.cancel(); stage = null; error = null; poster = null; last = null; stream = null; queueToken++; queue = emptyList(); queueIndex = -1; queueName = null
         c.setMediaItem(item, startMs); c.prepare(); c.play()
         title = d.title
     }
@@ -613,7 +672,7 @@ class MainActivity : ComponentActivity() {
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_READY && PlayerHolder.stage != null) PlayerHolder.stage = null
             if (state == Player.STATE_BUFFERING && PlayerHolder.stage == null && PlayerHolder.error == null) PlayerHolder.stage = "Carregando..."
-            if (state == Player.STATE_READY) PlayerHolder.error = null
+            if (state == Player.STATE_READY) PlayerHolder.onStartedPlaying()
         }
         override fun onMediaMetadataChanged(m: MediaMetadata) { m.title?.let { PlayerHolder.title = it.toString() } }
     }
@@ -654,7 +713,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         // Só quando os vídeos vão direto pelo yt-dlp: deixa o Python carregado, para o toque não esperar ele iniciar.
-        App.app.scope.launch { runCatching { if (Streams.ytDlpFirst()) YtServer.warm() } }
+        App.app.scope.launch { runCatching { if (Streams.ytDlpFirst()) YtServer.warm() else NpExtract.warm() } }
         BgVideo.onUiVisible(true)
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         val f = MediaController.Builder(this, token).buildAsync()
@@ -664,6 +723,8 @@ class MainActivity : ComponentActivity() {
                 PlayerHolder.controller = c
                 PlayerHolder.isPlaying = c.isPlaying
                 if (!PlayerHolder.parked) PlayerHolder.title = c.mediaMetadata.title?.toString()
+                // A fila andou com o app fechado: o aviso de "Carregando" ficou para trás, porque ninguém ouviu o vídeo começar.
+                if (c.playbackState == Player.STATE_READY || c.playbackState == Player.STATE_ENDED) PlayerHolder.onStartedPlaying(seen = false)
                 PlayerHolder.restoreSaved()
             }
         }, MoreExecutors.directExecutor())
@@ -677,8 +738,13 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    fun setFullscreen(on: Boolean) {
-        requestedOrientation = if (on) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    /** [tall]: vídeo em pé (Shorts) enche a tela com o celular em pé. */
+    fun setFullscreen(on: Boolean, tall: Boolean = false) {
+        requestedOrientation = when {
+            !on -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            tall -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
         val wc = WindowCompat.getInsetsController(window, window.decorView)
         wc.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (on) wc.hide(WindowInsetsCompat.Type.systemBars()) else wc.show(WindowInsetsCompat.Type.systemBars())
@@ -720,7 +786,9 @@ fun Root() {
             } else if (route != "player" && PlayerHolder.title != null) Column(Modifier.background(Hud.bar).navigationBarsPadding()) { MiniPlayer(nav) }
         },
     ) { pad ->
-        NavHost(nav, "canais", Modifier.padding(if (route == "player") PaddingValues(0.dp) else pad)) {
+        // O padrão da biblioteca é 0,7 s entre uma tela e outra: o app parecia lento a cada toque.
+        NavHost(nav, "canais", Modifier.padding(if (route == "player") PaddingValues(0.dp) else pad),
+            enterTransition = { fadeIn(tween(150)) }, exitTransition = { fadeOut(tween(100)) }) {
             composable("novidades") { NovidadesScreen(nav) }
             composable("canais") { CanaisScreen(nav) }
             composable("busca") { SearchScreen(nav) }
@@ -831,17 +899,25 @@ fun PlayerScreen(nav: NavHostController) {
                     PlayerView(ctx).apply {
                         player = c
                         setShowNextButton(false); setShowPreviousButton(false)
-                        setFullscreenButtonClickListener { on -> full = on; act.setFullscreen(on) }
+                        setFullscreenButtonClickListener { on ->
+                            full = on
+                            act.setFullscreen(on, tall = PlayerHolder.controller?.videoSize?.let { it.height > it.width } == true)
+                        }
                         attachGestures(this, act, { gestOn.value }) { hint = it }
                     }
                 },
                 update = {
                     it.player = c
+                    // Quem sai da tela cheia pelo Voltar não passa pelo botão: sem isto, ele pedia dois toques para entrar de novo.
+                    it.setFullscreenButtonState(full)
                     // Tela acesa enquanto a imagem toca; pausado ou só com som, ela apaga normalmente.
                     it.keepScreenOn = PlayerHolder.isPlaying && !PlayerHolder.audioOnly
                 },
+                // Sem isto, cada abertura do player deixava uma tela antiga presa a ele.
+                onRelease = { it.player = null },
                 modifier = Modifier.fillMaxSize(),
             ) else CircularProgressIndicator(color = Hud.accent)
+            PlayerHolder.poster?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = 0.6f) }
             // Deitado ou em tela cheia: fila, qualidade e modo sono num painel por cima do vídeo.
             if (full || land) {
                 if (!panel) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
@@ -868,7 +944,11 @@ fun PlayerScreen(nav: NavHostController) {
                 Text(h, color = Color.White, style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(Color(0xB3000000)).padding(horizontal = 16.dp, vertical = 10.dp))
             }
-            PlayerHolder.stage?.let { st ->
+            // Pular para um ponto já guardado leva milésimos: o aviso só aparece se demorar, em vez de piscar a cada toque.
+            val busy = PlayerHolder.stage != null
+            var slow by remember { mutableStateOf(false) }
+            LaunchedEffect(busy) { if (busy && PlayerHolder.poster == null) kotlinx.coroutines.delay(400); slow = busy }
+            PlayerHolder.stage?.takeIf { slow }?.let { st ->
                 Column(Modifier.clip(RoundedCornerShape(10.dp)).background(Color(0xCC000000)).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = Hud.accent)
                     Spacer(Modifier.height(10.dp))

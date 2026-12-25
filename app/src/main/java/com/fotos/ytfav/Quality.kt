@@ -45,7 +45,8 @@ fun QualityRow() {
         Column(Modifier.weight(1f)) {
             Text("Qualidade", color = Hud.onFrameMuted, style = MaterialTheme.typography.bodySmall)
             Text(currentQualityLabel(), color = Color.White, style = MaterialTheme.typography.titleMedium)
-            Text(PlayerHolder.linkMs?.let { "Link do YouTube em " + String.format(java.util.Locale("pt", "BR"), "%.1f s", it / 1000.0) } ?: "Link já estava guardado",
+            fun s(ms: Long) = String.format(java.util.Locale("pt", "BR"), "%.1f s", ms / 1000.0)
+            Text(((PlayerHolder.openMs?.let { "abriu em ${s(it)} · " } ?: "") + (PlayerHolder.linkMs?.let { "link do YouTube em ${s(it)}" } ?: "link já estava guardado")).replaceFirstChar { it.uppercase() },
                 color = Hud.onFrameMuted, style = MaterialTheme.typography.bodySmall)
         }
         BlockButton("Trocar", { open = true; if (s.fmts.isEmpty()) PlayerHolder.loadFormats() }, variant = Btn.Ghost, small = true)
